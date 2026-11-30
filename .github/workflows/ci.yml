@@ -1,0 +1,335 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+      - 'openfeature/v*'
+      - 'wifaws/v*'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  lint-go:
+    name: Lint (golangci-lint)
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run golangci-lint across all modules
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e GOCACHE=/tmp/gocache \
+            -e GOPATH=/tmp/gopath \
+            -e GOLANGCI_LINT_CACHE=/tmp/golangci-cache \
+            -e GOTOOLCHAIN=auto \
+            -v "$PWD:/src" \
+            -w /src \
+            docker.io/golangci/golangci-lint:v2.15.0 \
+            sh -ec '
+              golangci-lint run ./...
+              (cd openfeature && golangci-lint run ./...)
+              (cd wifaws && golangci-lint run ./...)
+            '
+
+  lint-govulncheck:
+    name: Vulncheck (Go ${{ matrix.go_version }})
+    runs-on: [self-hosted, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        go_version: ['1.26.11', '1.27.4']
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run govulncheck across all modules
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e GOCACHE=/tmp/gocache \
+            -e GOPATH=/tmp/gopath \
+            -e GOTOOLCHAIN=local \
+            -v "$PWD:/src" \
+            -w /src \
+            docker.io/library/golang:${{ matrix.go_version }} \
+            sh -ec '
+              for mod in . openfeature wifaws; do
+                (cd "$mod" && go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...) || exit 1
+              done
+            '
+
+  lint-tidy:
+    name: Verify go.mod tidy & zero core deps
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify tidy modules and stdlib-only core
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e GOCACHE=/tmp/gocache \
+            -e GOPATH=/tmp/gopath \
+            -e GOTOOLCHAIN=local \
+            -e GOFLAGS=-mod=mod \
+            -v "$PWD:/src" \
+            -w /src \
+            docker.io/library/golang:1.26.11 \
+            sh -ec '
+              for mod in . openfeature wifaws; do
+                (cd "$mod" && go mod tidy) || exit 1
+              done
+            '
+          git diff --exit-code -- go.mod go.sum openfeature/go.mod openfeature/go.sum wifaws/go.mod wifaws/go.sum
+          test ! -s go.sum || (echo "the core module gained a dependency - it must stay standard-library only" && exit 1)
+
+  lint-sdk-version:
+    name: Verify SDK version & CHANGELOG
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check version.go, CHANGELOG.md and tag
+        run: |
+          set -eu
+          version=$(sed -n 's/^const Version = "\(.*\)"$/\1/p' version.go)
+          changelog=$(sed -n 's/^## \[v\{0,1\}\([0-9][^]]*\)\].*/\1/p' CHANGELOG.md | head -n 1)
+          echo "version.go: $version, CHANGELOG.md: $changelog"
+          if [ -z "$version" ] || [ "$version" != "$changelog" ]; then
+            echo "ERROR: version.go Version ($version) and the newest CHANGELOG.md entry ($changelog) differ."
+            exit 1
+          fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME##*/}"
+            if [ "v$version" != "$tag" ]; then
+              echo "ERROR: tag $GITHUB_REF_NAME releases $tag but version.go says $version."
+              exit 1
+            fi
+          fi
+
+  lint-submodule-core-version:
+    name: Verify submodule core pins
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check submodule core require lines
+        run: |
+          set -eu
+          for mod in openfeature wifaws; do
+            required=$(awk '/^\tgithub\.com\/westyxdev\/nexus-sdk-go v/ {print $2}' "$mod/go.mod")
+            if [ -z "$required" ]; then
+              echo "$mod/go.mod does not require the core module"; exit 1
+            fi
+            echo "$mod requires core $required"
+            if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              want="${GITHUB_REF_NAME##*/}"
+              if [ "$required" != "$want" ]; then
+                echo "ERROR: tag $GITHUB_REF_NAME releases $want but $mod/go.mod requires core $required."
+                exit 1
+              fi
+            fi
+          done
+
+  verify-submodules-without-replace:
+    name: Verify submodules against proxy.golang.org
+    if: github.ref_type == 'tag'
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and test submodules without local replace
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e GOCACHE=/tmp/gocache \
+            -e GOPATH=/tmp/gopath \
+            -e GOTOOLCHAIN=local \
+            -e GOFLAGS=-mod=mod \
+            -v "$PWD:/src:ro" \
+            -w /tmp \
+            docker.io/library/golang:1.26.11 \
+            sh -ec '
+              for mod in openfeature wifaws; do
+                rm -rf "/tmp/$mod" && cp -r "/src/$mod" "/tmp/$mod"
+                cd "/tmp/$mod"
+                go mod edit -dropreplace=github.com/westyxdev/nexus-sdk-go
+                go build ./...
+                go vet ./...
+                go test -race -count=1 ./...
+                echo "$mod builds and passes its tests against the published core"
+              done
+            '
+
+  test-go:
+    name: Test (Go ${{ matrix.go_version }})
+    runs-on: [self-hosted, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        go_version: ['1.26.11', '1.27.4']
+    steps:
+      - uses: actions/checkout@v7
+      - name: Vet and test all modules
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e GOCACHE=/tmp/gocache \
+            -e GOPATH=/tmp/gopath \
+            -e GOTOOLCHAIN=local \
+            -v "$PWD:/src" \
+            -w /src \
+            docker.io/library/golang:${{ matrix.go_version }} \
+            bash -ec '
+              go vet ./... && go test -race -shuffle=on -count=1 -coverprofile=coverage.out -covermode=atomic ./...
+              (cd openfeature && go vet ./... && go test -race -shuffle=on -count=1 -coverprofile=coverage.out -covermode=atomic ./...)
+              (cd wifaws && go vet ./... && go test -race -shuffle=on -count=1 -coverprofile=coverage.out -covermode=atomic ./...)
+            '
+      - name: Upload coverage profiles
+        if: matrix.go_version == '1.26.11'
+        uses: actions/upload-artifact@v7
+        with:
+          name: go-coverage
+          path: |
+            coverage.out
+            openfeature/coverage.out
+            wifaws/coverage.out
+          retention-days: 1
+
+  test-fuzz:
+    name: Fuzz regression gate (Go 1.27)
+    runs-on: [self-hosted, build]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Run fuzz targets (20s each)
+        run: |
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e GOCACHE=/tmp/gocache \
+            -e GOPATH=/tmp/gopath \
+            -e GOTOOLCHAIN=local \
+            -v "$PWD:/src" \
+            -w /src \
+            docker.io/library/golang:1.27.4 \
+            bash -ec '
+              for target in $(go test -list "Fuzz.*" . | grep "^Fuzz"); do
+                echo "--- $target"
+                go test -run "^${target}$" -fuzz "^${target}$" -fuzztime=20s .
+              done
+            '
+      - name: Upload failing fuzz corpus
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-corpus-failure
+          path: testdata/fuzz/
+          retention-days: 7
+
+  sonarqube-check:
+    name: SonarQube Quality Gate
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [test-go]
+    runs-on: [self-hosted, build]
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: go-coverage
+      - name: Run sonar-scanner in Podman container
+        env:
+          SONAR_HOST_URL: ${{ vars.SONAR_HOST_URL }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          set -eu
+          if [ -z "${SONAR_HOST_URL:-}" ] || [ -z "${SONAR_TOKEN:-}" ]; then
+            echo "Skipping SonarQube: SONAR_HOST_URL or SONAR_TOKEN not configured"
+            exit 0
+          fi
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e SONAR_USER_HOME=/tmp/.sonar \
+            -e SONAR_HOST_URL="$SONAR_HOST_URL" \
+            -e SONAR_TOKEN="$SONAR_TOKEN" \
+            -v "$PWD:/usr/src" \
+            -w /usr/src \
+            docker.io/sonarsource/sonar-scanner-cli:12.1.0.3233_8.0.1 \
+            -Dsonar.working.directory=/tmp/sonar-work
+
+  github-release:
+    name: Create GitHub Release
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs:
+      - lint-go
+      - lint-govulncheck
+      - lint-tidy
+      - lint-sdk-version
+      - lint-submodule-core-version
+      - verify-submodules-without-replace
+      - test-go
+      - test-fuzz
+    runs-on: [self-hosted, build]
+    permissions:
+      contents: write
+    steps:
+      - name: Create release via GitHub API
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          curl -fsS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases" \
+            -d "$(jq -nc --arg tag "$TAG" '{tag_name: $tag, name: $tag, generate_release_notes: true}')" \
+            >/dev/null
+          echo "Created GitHub Release ${TAG}"
+
+  notify-nexus-release:
+    name: Notify Nexus SDK catalog
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: [github-release]
+    runs-on: [self-hosted, build]
+    continue-on-error: true
+    steps:
+      - name: Report release to Nexus dev and prod catalogs
+        env:
+          TAG: ${{ github.ref_name }}
+          NEXUS_DEV_API_URL: ${{ vars.NEXUS_DEV_API_URL }}
+          NEXUS_PROD_API_URL: ${{ vars.NEXUS_PROD_API_URL }}
+          NEXUS_DEV_SDK_RELEASE_TOKEN: ${{ secrets.NEXUS_DEV_SDK_RELEASE_TOKEN }}
+          NEXUS_PROD_SDK_RELEASE_TOKEN: ${{ secrets.NEXUS_PROD_SDK_RELEASE_TOKEN }}
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          RELEASE_URL="https://pkg.go.dev/github.com/westyxdev/nexus-sdk-go@${TAG}"
+          PAYLOAD=$(jq -nc --arg v "$VERSION" --arg u "$RELEASE_URL" '{version: $v, release_url: $u}')
+          notify() {
+            ENV_NAME="$1"
+            BASE_URL="$2"
+            TOKEN="$3"
+            if [ -z "$TOKEN" ]; then
+              echo "Skipping ${ENV_NAME}: token not configured"
+              return 0
+            fi
+            echo "Reporting go ${VERSION} to ${ENV_NAME} (${BASE_URL})..."
+            curl -fsS --max-time 15 -X POST "${BASE_URL}/v1/internal/sdk-versions/go" \
+              -H "Authorization: Bearer ${TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD"
+            echo ""
+          }
+          notify "dev"  "${NEXUS_DEV_API_URL:-https://api.westyx.cloud}" "${NEXUS_DEV_SDK_RELEASE_TOKEN:-}" || true
+          notify "prod" "${NEXUS_PROD_API_URL:-https://api.westyx.dev}"  "${NEXUS_PROD_SDK_RELEASE_TOKEN:-}" || true

@@ -1,0 +1,15 @@
+# Test / coverage artifacts
+*.test
+*.out
+coverage.txt
+
+# Build output
+/bin/
+
+# Local agent work files
+.work
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

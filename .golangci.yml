@@ -1,0 +1,58 @@
+# golangci-lint configuration for the Nexus Go SDK.
+# Enforced in CI (see .github/workflows/ci.yml). Keep the tree green.
+version: "2"
+
+linters:
+  # Default set: errcheck, govet, ineffassign, staticcheck, unused.
+  default: standard
+  # Security and correctness linters on top of the default set. The R1 audit found
+  # defects in classes the default set does not examine at all, and several of them
+  # are mechanically detectable - a linter that catches one is cheaper than the
+  # review round that would otherwise find it.
+  enable:
+    - gosec         # the security scanner; nothing else in the set looks for this class
+    - errorlint     # == and type assertions on errors, which break as soon as anything wraps
+    - bodyclose     # an unclosed response body leaks a connection
+    - noctx         # a request built without a context cannot be cancelled by its caller
+    - contextcheck  # a function that discards the context it was handed
+    - nilerr        # returning nil after checking a non-nil error
+    - usetesting    # t.Context / t.Setenv / t.TempDir over hand-rolled equivalents
+    - copyloopvar   # loop-variable copies, meaningless since Go 1.22
+    - durationcheck # multiplying two durations, which is almost always a unit bug
+    - unconvert     # conversions that do nothing
+    - wastedassign  # a value assigned and then overwritten before being read
+    - misspell
+  settings:
+    gosec:
+      excludes:
+        # G104 duplicates errcheck, which is enabled and configured below.
+        - G104
+    errcheck:
+      # Closing an http.Response.Body on the defer path is idiomatic Go and the
+      # error is conventionally ignored; the SDK already drains/handles bodies
+      # where it matters. resp.Body is typed io.ReadCloser, so exclude that
+      # Close - this removes the body-close noise without hiding any actionable
+      # error (nothing else in the SDK ignores an io.ReadCloser.Close).
+      exclude-functions:
+        - (io.ReadCloser).Close
+  exclusions:
+    rules:
+      # Cleanup calls in tests (client.Close, resp.Body.Close) return errors that
+      # are not actionable in a test teardown; do not require checking them.
+      - path: _test\.go
+        linters:
+          - errcheck
+      # Test servers and fixtures legitimately do things that are worth flagging in
+      # production code: binding a listener, writing a fixture with a deliberately
+      # loose mode to prove the SDK corrects it, opening a path built from a
+      # variable.
+      - path: _test\.go
+        linters:
+          - gosec
+      # The GCP and Azure metadata endpoints are HTTP-only by design - link-local
+      # addresses that do not serve TLS. Both call sites already carry a nolint for
+      # the equivalent semgrep rule.
+      - path: wif\.go
+        linters:
+          - gosec
+        text: "G107"
