@@ -74,5 +74,4 @@ replace is not in effect and the real proxy resolution is exercised.
 
 ## Docs to update on release
 - This repo's own README
-- This SDK's wiki - a separate git repository (`go.wiki`)
 - This SDK's page in the `public-documentation` repository's `sdks/go` directory, sibling to this repo
