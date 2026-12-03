@@ -5,8 +5,7 @@ and config service. It keeps a service's values in memory, so every read answers
 call, and a live connection delivers a change made in the console within milliseconds.
 
 **Documentation: [docs.westyx.dev/sdks/go](https://docs.westyx.dev/sdks/go)** - start with
-[Installation](https://docs.westyx.dev/sdks/go/installation). The
-[wiki](https://github.com/westyxdev/nexus-sdk-go/wiki) carries the same pages.
+[Installation](https://docs.westyx.dev/sdks/go/installation).
 
 ## Modules
 
