@@ -41,11 +41,18 @@ import (
 //   - "gcp"        - fetch an instance identity token from
 //     http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity.
 //   - "azure"      - prefer the AKS Workload Identity projected token file
-//     ($AZURE_FEDERATED_TOKEN_FILE) when present; otherwise fetch a
+//     ($AZURE_FEDERATED_TOKEN_FILE) when present. When an Entra ID Application
+//     ID URI Audience ("api://<client-id>") is also configured alongside
+//     $AZURE_CLIENT_ID, $AZURE_TENANT_ID and $AZURE_AUTHORITY_HOST, the SDK
+//     exchanges the projected federated JWT at Entra ID's v2.0 token endpoint
+//     (client_credentials with jwt-bearer client_assertion) to obtain a genuine
+//     Entra ID v2.0 access token matching a Nexus azure trust policy. Without
+//     an "api://..." audience, the projected token file is sent directly to
+//     Nexus (matching a Nexus kubernetes trust policy for the AKS OIDC issuer).
+//     When $AZURE_FEDERATED_TOKEN_FILE is absent, the SDK fetches a
 //     managed-identity token from the IMDS endpoint
-//     http://169.254.169.254/metadata/identity/oauth2/token. The IMDS path
-//     requires an explicit Audience (your Azure AD app registration's
-//     Application ID URI, e.g. "api://<client-id>").
+//     http://169.254.169.254/metadata/identity/oauth2/token, which requires an
+//     explicit Audience ("api://<client-id>").
 //   - "developer"  - use a Nexus session the Westyx CLI already obtained for
 //     this machine. Ambient: there is nothing to configure, and if the CLI has
 //     set this machine up for the service the SDK finds it. This provider
@@ -113,12 +120,16 @@ type WIFConfig struct {
 
 	// Audience is the audience claim the SDK requests from the workload
 	// identity provider. Required by the GCP metadata endpoint (defaults to
-	// "westyx-nexus" there). For the Azure IMDS path it MUST be your app
-	// registration's Application ID URI, "api://<client-id>": anything else -
-	// the generic default, a broad resource such as https://management.azure.com,
-	// a value with whitespace - is refused, because IMDS would mint a token for
-	// that other resource and the SDK would send it to Nexus. Kubernetes/AWS projected tokens carry the audience
-	// configured in the pod spec - this field is informational there.
+	// "westyx-nexus" there). For Azure IMDS it MUST be your app registration's
+	// Application ID URI, "api://<client-id>": anything else - the generic
+	// default, a broad resource such as https://management.azure.com, a value
+	// with whitespace - is refused, because IMDS would mint a token for that
+	// other resource and the SDK would send it to Nexus. On AKS Workload
+	// Identity ($AZURE_FEDERATED_TOKEN_FILE), setting Audience to
+	// "api://<client-id>" enables the Entra ID client_assertion exchange for a
+	// Nexus azure trust policy; omitting it keeps the direct projected-token
+	// path (for a Nexus kubernetes trust policy). Kubernetes/AWS projected tokens carry the
+	// audience configured in the pod spec - this field is informational there.
 	Audience string
 }
 
@@ -259,15 +270,20 @@ const (
 	defaultWIFAudience = "westyx-nexus"
 	tokenExchangePath  = "/v1/auth/token-exchange" //nolint:gosec // G101: an endpoint path, not a credential
 
-	k8sTokenPath           = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // G101: the kubelet projection path, not a credential
-	awsTokenEnv            = "AWS_WEB_IDENTITY_TOKEN_FILE"                         //nolint:gosec // G101: an environment variable name, not a credential
-	azureFederatedTokenEnv = "AZURE_FEDERATED_TOKEN_FILE"
+	k8sTokenPath             = "/var/run/secrets/kubernetes.io/serviceaccount/token" //nolint:gosec // G101: the kubelet projection path, not a credential
+	awsTokenEnv              = "AWS_WEB_IDENTITY_TOKEN_FILE"                         //nolint:gosec // G101: an environment variable name, not a credential
+	azureFederatedTokenEnv   = "AZURE_FEDERATED_TOKEN_FILE"
+	azureClientIDEnv         = "AZURE_CLIENT_ID"
+	azureTenantIDEnv         = "AZURE_TENANT_ID"
+	azureAuthorityHostEnv    = "AZURE_AUTHORITY_HOST"
+	entraClientAssertionType = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 
 	gcpIMDSURL        = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
 	gcpProbeURL       = "http://metadata.google.internal/computeMetadata/v1/"
 	azureIMDSURL      = "http://169.254.169.254/metadata/identity/oauth2/token"
 	azureProbeURL     = "http://169.254.169.254/metadata/instance?api-version=2018-02-01"
 	imdsTimeout       = 2 * time.Second
+	entraTokenTimeout = 10 * time.Second
 	maxTokenFileBytes = 64 << 10
 	maxMetadataBytes  = 64 << 10
 )
@@ -360,11 +376,15 @@ func resolveWIFSource(ctx context.Context, cfg *WIFConfig, target ExchangeTarget
 	case WIFProviderGCP:
 		return &wifSource{provider: WIFProviderGCP, exchange: oidcPayload(gcpTokenSourceAt(meta, gcpIMDSURL, audience)), meta: meta}, nil
 	case WIFProviderAzure:
-		src, err := azureExchangeSource(cfg, meta)
+		src, ownedClient, err := resolveAzureExchangeSource(cfg, meta, nil, false)
 		if err != nil {
+			meta.CloseIdleConnections()
 			return nil, err
 		}
-		return &wifSource{provider: WIFProviderAzure, exchange: src, meta: meta}, nil
+		if ownedClient != meta {
+			meta.CloseIdleConnections()
+		}
+		return &wifSource{provider: WIFProviderAzure, exchange: src, meta: ownedClient}, nil
 	case WIFProviderDeveloper:
 		direct, err := developerSourceFor(devDir, target)
 		if errors.Is(err, errNoDeveloperCredential) {
@@ -422,19 +442,30 @@ func autoDetectWIFSource(ctx context.Context, cfg *WIFConfig, audience string, t
 	}
 	if path := os.Getenv(azureFederatedTokenEnv); path != "" {
 		if _, err := os.Stat(path); err == nil { //nolint:gosec
-			return &wifSource{provider: WIFProviderAzure, exchange: oidcPayload(azureFederatedTokenSource())}, nil
+			src, ownedClient, err := resolveAzureExchangeSource(cfg, meta, nil, false)
+			if err != nil {
+				meta.CloseIdleConnections()
+				return nil, err
+			}
+			if ownedClient != meta {
+				meta.CloseIdleConnections()
+			}
+			return &wifSource{provider: WIFProviderAzure, exchange: src, meta: ownedClient}, nil
 		}
 	}
 	if probeMetadata(ctx, meta, gcpProbeURL, "Metadata-Flavor", "Google") {
 		return &wifSource{provider: WIFProviderGCP, exchange: oidcPayload(gcpTokenSourceAt(meta, gcpIMDSURL, audience)), meta: meta}, nil
 	}
 	if probeMetadata(ctx, meta, azureProbeURL, "Metadata", "true") {
-		src, err := azureExchangeSource(cfg, meta)
+		src, ownedClient, err := resolveAzureExchangeSource(cfg, meta, nil, false)
 		if err != nil {
 			meta.CloseIdleConnections()
 			return nil, err
 		}
-		return &wifSource{provider: WIFProviderAzure, exchange: src, meta: meta}, nil
+		if ownedClient != meta {
+			meta.CloseIdleConnections()
+		}
+		return &wifSource{provider: WIFProviderAzure, exchange: src, meta: ownedClient}, nil
 	}
 	meta.CloseIdleConnections()
 
@@ -457,20 +488,214 @@ func autoDetectWIFSource(ctx context.Context, cfg *WIFConfig, audience string, t
 	return nil, ErrWIFNotConfigured
 }
 
-// azureExchangeSource picks the Azure credential path: the AKS Workload
-// Identity projected token file when present, otherwise the IMDS
-// managed-identity endpoint. The IMDS path refuses to run with the generic
-// default audience - Azure AD rejects a bare "westyx-nexus" resource, so
-// failing fast with guidance beats a confusing 400 from IMDS.
+// azureExchangeSource picks the Azure credential path for tests and callers
+// that only need the ExchangePayloadFunc.
 func azureExchangeSource(cfg *WIFConfig, meta *http.Client) (ExchangePayloadFunc, error) {
+	src, _, err := resolveAzureExchangeSource(cfg, meta, nil, false)
+	return src, err
+}
+
+// resolveAzureExchangeSource picks the Azure credential path:
+//   - AKS Workload Identity ($AZURE_FEDERATED_TOKEN_FILE) with an Entra ID
+//     api://<client-id> Audience: exchange the projected federated JWT at
+//     Entra ID's v2.0 token endpoint for a genuine Entra ID v2.0 access token.
+//   - AKS Workload Identity without an api:// Audience: send the projected
+//     federated JWT directly (backward-compatible path for a Nexus kubernetes
+//     trust policy).
+//   - Otherwise: fetch a managed-identity token from Azure IMDS (requires an
+//     explicit api://<client-id> Audience).
+func resolveAzureExchangeSource(cfg *WIFConfig, meta, entraClient *http.Client, allowLoopbackHTTP bool) (ExchangePayloadFunc, *http.Client, error) {
 	if path := os.Getenv(azureFederatedTokenEnv); path != "" {
-		return oidcPayload(azureFederatedTokenSource()), nil
+		if strings.HasPrefix(strings.TrimSpace(cfg.Audience), "api://") {
+			if !isValidAzureAPIAudience(cfg.Audience) {
+				return nil, nil, fmt.Errorf("%w: the AKS Entra ID path requires WIFConfig.Audience set to your app registration's Application ID URI, api://<client-id>", ErrWIFNotConfigured)
+			}
+			clientID, err := validateAzureClientID(os.Getenv(azureClientIDEnv))
+			if err != nil {
+				return nil, nil, err
+			}
+			tenantID, err := validateAzureTenantID(os.Getenv(azureTenantIDEnv))
+			if err != nil {
+				return nil, nil, err
+			}
+			authorityHost, err := validateAzureAuthorityHost(os.Getenv(azureAuthorityHostEnv), allowLoopbackHTTP)
+			if err != nil {
+				return nil, nil, err
+			}
+			hc := entraClient
+			if hc == nil {
+				hc = newEntraTokenClient()
+			}
+			return oidcPayload(azureEntraTokenSource(hc, authorityHost, tenantID, clientID, cfg.Audience)), hc, nil
+		}
+		return oidcPayload(azureFederatedTokenSource()), nil, nil
 	}
-	audience := cfg.Audience
-	if !strings.HasPrefix(audience, "api://") || audience == "api://" || strings.ContainsFunc(audience, unicode.IsSpace) {
-		return nil, fmt.Errorf("%w: the Azure IMDS path requires WIFConfig.Audience set to your app registration's Application ID URI, api://<client-id> - IMDS mints a token for whatever resource is named, so any other value would send Nexus a token meant for something else", ErrWIFNotConfigured)
+	if !isValidAzureAPIAudience(cfg.Audience) {
+		return nil, nil, fmt.Errorf("%w: the Azure IMDS path requires WIFConfig.Audience set to your app registration's Application ID URI, api://<client-id> - IMDS mints a token for whatever resource is named, so any other value would send Nexus a token meant for something else", ErrWIFNotConfigured)
 	}
-	return oidcPayload(azureTokenSourceAt(meta, azureIMDSURL, audience)), nil
+	return oidcPayload(azureTokenSourceAt(meta, azureIMDSURL, cfg.Audience)), meta, nil
+}
+
+// isValidAzureAPIAudience reports whether audience is a well-formed Entra ID
+// Application ID URI of the form api://<client-id> without whitespace, control
+// characters, query strings or fragments.
+func isValidAzureAPIAudience(audience string) bool {
+	if !strings.HasPrefix(audience, "api://") {
+		return false
+	}
+	if strings.ContainsFunc(audience, func(r rune) bool {
+		return unicode.IsSpace(r) || r < 0x21 || r > 0x7e
+	}) {
+		return false
+	}
+	if strings.ContainsAny(audience, "?#") {
+		return false
+	}
+	id := strings.TrimRight(strings.TrimPrefix(audience, "api://"), "/")
+	return id != ""
+}
+
+// validateAzureAuthorityHost validates AZURE_AUTHORITY_HOST. HTTPS is required
+// in production; allowLoopbackHTTP is an unexported test seam for httptest.Server.
+func validateAzureAuthorityHost(raw string, allowLoopbackHTTP bool) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: %s is not set", ErrWIFNotConfigured, azureAuthorityHostEnv)
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid %s: it does not parse as a URL", ErrWIFNotConfigured, azureAuthorityHostEnv)
+	}
+	switch {
+	case u.User != nil:
+		return "", fmt.Errorf("%w: invalid %s %q: credentials in the URL are not allowed", ErrWIFNotConfigured, azureAuthorityHostEnv, redactedEndpoint(u))
+	case u.RawQuery != "" || u.ForceQuery:
+		return "", fmt.Errorf("%w: invalid %s %q: a query string is not allowed", ErrWIFNotConfigured, azureAuthorityHostEnv, redactedEndpoint(u))
+	case u.Fragment != "" || strings.Contains(trimmed, "#"):
+		return "", fmt.Errorf("%w: invalid %s %q: a fragment is not allowed", ErrWIFNotConfigured, azureAuthorityHostEnv, redactedEndpoint(u))
+	case u.Opaque != "" || u.Host == "" || u.Hostname() == "":
+		return "", fmt.Errorf("%w: invalid %s %q: missing host", ErrWIFNotConfigured, azureAuthorityHostEnv, redactedEndpoint(u))
+	case u.Path != "" && u.Path != "/":
+		return "", fmt.Errorf("%w: invalid %s %q: a path is not allowed", ErrWIFNotConfigured, azureAuthorityHostEnv, redactedEndpoint(u))
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch {
+	case scheme == "https":
+	case scheme == "http" && allowLoopbackHTTP && isLoopbackHost(u.Hostname()):
+	default:
+		return "", fmt.Errorf("%w: %s must use https (got %q)", ErrWIFNotConfigured, azureAuthorityHostEnv, redactedEndpoint(u))
+	}
+	return scheme + "://" + u.Host, nil
+}
+
+// validateAzureTenantID validates AZURE_TENANT_ID to prevent path traversal or
+// URL injection into the Entra ID token endpoint.
+func validateAzureTenantID(raw string) (string, error) {
+	tenant := strings.TrimSpace(raw)
+	if tenant == "" {
+		return "", fmt.Errorf("%w: %s is not set", ErrWIFNotConfigured, azureTenantIDEnv)
+	}
+	if len(tenant) > 255 || tenant[0] == '.' || tenant[len(tenant)-1] == '.' || strings.Contains(tenant, "..") {
+		return "", fmt.Errorf("%w: invalid %s", ErrWIFNotConfigured, azureTenantIDEnv)
+	}
+	for i := 0; i < len(tenant); i++ {
+		b := tenant[i]
+		isAlpha := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+		isDigit := b >= '0' && b <= '9'
+		if !isAlpha && !isDigit && b != '-' && b != '.' {
+			return "", fmt.Errorf("%w: invalid %s", ErrWIFNotConfigured, azureTenantIDEnv)
+		}
+	}
+	return tenant, nil
+}
+
+// validateAzureClientID validates AZURE_CLIENT_ID.
+func validateAzureClientID(raw string) (string, error) {
+	clientID := strings.TrimSpace(raw)
+	if clientID == "" {
+		return "", fmt.Errorf("%w: %s is not set", ErrWIFNotConfigured, azureClientIDEnv)
+	}
+	if len(clientID) > 255 {
+		return "", fmt.Errorf("%w: invalid %s", ErrWIFNotConfigured, azureClientIDEnv)
+	}
+	for i := 0; i < len(clientID); i++ {
+		if b := clientID[i]; b < 0x21 || b > 0x7e {
+			return "", fmt.Errorf("%w: invalid %s", ErrWIFNotConfigured, azureClientIDEnv)
+		}
+	}
+	return clientID, nil
+}
+
+// newEntraTokenClient returns the HTTP client for Entra ID client_assertion
+// token exchanges. It refuses redirects so client_assertion is never forwarded
+// to another host, keeps no cookies, and bounds every request to entraTokenTimeout.
+func newEntraTokenClient() *http.Client {
+	t := newTransport()
+	t.MaxIdleConns = 2
+	t.MaxIdleConnsPerHost = 2
+	t.ResponseHeaderTimeout = entraTokenTimeout
+	return &http.Client{
+		Timeout:   entraTokenTimeout,
+		Transport: t,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return errors.New("nexus: Entra ID token endpoint does not redirect - refusing to follow")
+		},
+	}
+}
+
+// azureEntraTokenSource exchanges the AKS Workload Identity projected JWT from
+// $AZURE_FEDERATED_TOKEN_FILE at Entra ID's v2.0 token endpoint for a genuine
+// Entra ID v2.0 access token scoped to <audience>/.default.
+func azureEntraTokenSource(hc *http.Client, authorityHost, tenantID, clientID, audience string) TokenSourceFunc {
+	endpoint := fmt.Sprintf("%s/%s/oauth2/v2.0/token", authorityHost, tenantID)
+	scope := strings.TrimRight(audience, "/") + "/.default"
+	readFederated := azureFederatedTokenSource()
+	return func(ctx context.Context) (string, error) {
+		rawAssertion, err := readFederated(ctx)
+		if err != nil {
+			return "", err
+		}
+		assertion, err := validateOIDCToken(rawAssertion)
+		if err != nil {
+			return "", err
+		}
+		form := url.Values{
+			"grant_type":            {"client_credentials"},
+			"client_id":             {clientID},
+			"client_assertion_type": {entraClientAssertionType},
+			"client_assertion":      {assertion},
+			"scope":                 {scope},
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+		if err != nil {
+			return "", fmt.Errorf("%w: building Azure Entra ID token request: %w", ErrWIFTokenExchangeFailed, err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json")
+		resp, err := hc.Do(req)
+		if err != nil {
+			return "", fmt.Errorf("%w: Azure Entra ID token exchange: %w", ErrWIFTokenExchangeFailed, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxMetadataBytes))
+			return "", fmt.Errorf("%w: Azure Entra ID token endpoint returned %d", ErrWIFTokenExchangeFailed, resp.StatusCode)
+		}
+		body, err := readMetadata(resp)
+		if err != nil {
+			return "", fmt.Errorf("%w: reading Azure Entra ID token response: %w", ErrWIFTokenExchangeFailed, err)
+		}
+		var parsed struct {
+			AccessToken string `json:"access_token"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			return "", fmt.Errorf("%w: decoding Azure Entra ID token response: %w", ErrWIFTokenExchangeFailed, err)
+		}
+		if parsed.AccessToken == "" {
+			return "", fmt.Errorf("%w: Azure Entra ID returned empty access_token", ErrWIFTokenExchangeFailed)
+		}
+		return parsed.AccessToken, nil
+	}
 }
 
 // k8sTokenSource reads the projected service-account token from disk on every

@@ -16,13 +16,13 @@ call, and a live connection delivers a change made in the console within millise
 | `github.com/westyxdev/nexus-sdk-go/wifaws` | AWS IAM workload identity (ECS, Fargate, Lambda, EC2); brings the AWS SDK |
 
 The three are tagged together and share one version number. Go 1.26 or newer.
-Latest release: **v0.21.0** - see the
+Latest release: **v0.22.0** - see the
 [version history](https://docs.westyx.dev/sdks/go/version-history).
 
 ## Install
 
 ```sh
-go get github.com/westyxdev/nexus-sdk-go@v0.21.0
+go get github.com/westyxdev/nexus-sdk-go@v0.22.0
 ```
 
 `go get` resolves the module through the public `proxy.golang.org` - no credentials are required.

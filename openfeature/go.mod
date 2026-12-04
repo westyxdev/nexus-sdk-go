@@ -6,7 +6,7 @@ toolchain go1.26.11
 
 require (
 	github.com/open-feature/go-sdk v1.20.0
-	github.com/westyxdev/nexus-sdk-go v0.21.0
+	github.com/westyxdev/nexus-sdk-go v0.22.0
 )
 
 require go.uber.org/mock v0.6.0 // indirect
