@@ -1,5 +1,36 @@
 # Changelog
 
+## [0.22.0] - 2026-12-04
+
+### Added
+
+- **AKS Workload Identity Entra ID `client_assertion` exchange:** when `$AZURE_FEDERATED_TOKEN_FILE`,
+  `$AZURE_CLIENT_ID`, `$AZURE_TENANT_ID`, and `$AZURE_AUTHORITY_HOST` are set and `WIFConfig.Audience`
+  is configured to an Entra ID Application ID URI (`api://<client-id>`), the `azure` WIF provider
+  exchanges the projected federated JWT at `${AZURE_AUTHORITY_HOST}${AZURE_TENANT_ID}/oauth2/v2.0/token`
+  (`grant_type=client_credentials`, `client_assertion_type=urn:ietf:params:oauth:client-assertion-type:jwt-bearer`,
+  `scope=<audience>/.default`) to obtain a genuine Entra ID v2.0 access token matching a Nexus `azure`
+  trust policy (`iss: ${AZURE_AUTHORITY_HOST}<tenant>/v2.0`, e.g. `https://login.microsoftonline.com/<tenant>/v2.0`
+  in public cloud, `aud: api://<client-id>`).
+  Without an `api://...` audience, the direct `$AZURE_FEDERATED_TOKEN_FILE` path (for a Nexus
+  `kubernetes` trust policy) stays unchanged.
+
+### Changed
+
+- **AKS Workload Identity with `Audience: "api://<client-id>"`:** deployments that previously set
+  an `api://...` `WIFConfig.Audience` alongside `$AZURE_FEDERATED_TOKEN_FILE` now perform the Entra
+  ID token exchange instead of posting the projected AKS JWT directly. If your Nexus trust policy is
+  still configured for the AKS OIDC issuer (`kubernetes`), either clear `WIFConfig.Audience` to keep
+  the direct path or switch the trust policy to `azure` (`${AZURE_AUTHORITY_HOST}<tenant>/v2.0`).
+- `openfeature` and `wifaws` require the core at `v0.22.0`.
+
+### Security
+
+- Validates `AZURE_AUTHORITY_HOST` (HTTPS required, rejects userinfo, query strings, fragments, and
+  extra paths), `AZURE_TENANT_ID`, and `AZURE_CLIENT_ID`; refuses HTTP redirects, bounds response
+  bodies to 64 KiB, enforces a 10 s timeout, and never includes `client_assertion`, `access_token`,
+  or Entra error response bodies in SDK errors.
+
 ## [0.21.0] - 2026-11-30
 
 ### Breaking
