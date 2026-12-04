@@ -276,6 +276,7 @@ const (
 	azureClientIDEnv         = "AZURE_CLIENT_ID"
 	azureTenantIDEnv         = "AZURE_TENANT_ID"
 	azureAuthorityHostEnv    = "AZURE_AUTHORITY_HOST"
+	azureAPIAudiencePrefix   = "api://"
 	entraClientAssertionType = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
 
 	gcpIMDSURL        = "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/identity"
@@ -506,7 +507,7 @@ func azureExchangeSource(cfg *WIFConfig, meta *http.Client) (ExchangePayloadFunc
 //     explicit api://<client-id> Audience).
 func resolveAzureExchangeSource(cfg *WIFConfig, meta, entraClient *http.Client, allowLoopbackHTTP bool) (ExchangePayloadFunc, *http.Client, error) {
 	if path := os.Getenv(azureFederatedTokenEnv); path != "" {
-		if strings.HasPrefix(strings.TrimSpace(cfg.Audience), "api://") {
+		if strings.HasPrefix(strings.TrimSpace(cfg.Audience), azureAPIAudiencePrefix) {
 			if !isValidAzureAPIAudience(cfg.Audience) {
 				return nil, nil, fmt.Errorf("%w: the AKS Entra ID path requires WIFConfig.Audience set to your app registration's Application ID URI, api://<client-id>", ErrWIFNotConfigured)
 			}
@@ -540,7 +541,7 @@ func resolveAzureExchangeSource(cfg *WIFConfig, meta, entraClient *http.Client, 
 // Application ID URI of the form api://<client-id> without whitespace, control
 // characters, query strings or fragments.
 func isValidAzureAPIAudience(audience string) bool {
-	if !strings.HasPrefix(audience, "api://") {
+	if !strings.HasPrefix(audience, azureAPIAudiencePrefix) {
 		return false
 	}
 	if strings.ContainsFunc(audience, func(r rune) bool {
@@ -551,7 +552,7 @@ func isValidAzureAPIAudience(audience string) bool {
 	if strings.ContainsAny(audience, "?#") {
 		return false
 	}
-	id := strings.TrimRight(strings.TrimPrefix(audience, "api://"), "/")
+	id := strings.TrimRight(strings.TrimPrefix(audience, azureAPIAudiencePrefix), "/")
 	return id != ""
 }
 
