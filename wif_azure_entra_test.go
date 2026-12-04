@@ -13,6 +13,41 @@ import (
 	"testing"
 )
 
+type capturedEntraRequest struct {
+	method, path, contentType     string
+	grantType, clientID           string
+	assertionType, assertion      string
+	scope                         string
+}
+
+func assertEntraRequest(t *testing.T, got capturedEntraRequest, tenantID, clientID, assertion, scope string) {
+	t.Helper()
+	if got.method != http.MethodPost {
+		t.Errorf("method = %q, want POST", got.method)
+	}
+	if got.path != "/"+tenantID+"/oauth2/v2.0/token" {
+		t.Errorf("path = %q, want /%s/oauth2/v2.0/token", got.path, tenantID)
+	}
+	if !strings.HasPrefix(got.contentType, "application/x-www-form-urlencoded") {
+		t.Errorf("Content-Type = %q", got.contentType)
+	}
+	if got.grantType != "client_credentials" {
+		t.Errorf("grant_type = %q", got.grantType)
+	}
+	if got.clientID != clientID {
+		t.Errorf("client_id = %q", got.clientID)
+	}
+	if got.assertionType != entraClientAssertionType {
+		t.Errorf("client_assertion_type = %q", got.assertionType)
+	}
+	if got.assertion != assertion {
+		t.Errorf("client_assertion = %q, want %q", got.assertion, assertion)
+	}
+	if got.scope != scope {
+		t.Errorf("scope = %q, want %q", got.scope, scope)
+	}
+}
+
 func TestAzureEntraTokenExchange_HappyPathAndRotation(t *testing.T) {
 	tokenFile := filepath.Join(t.TempDir(), "federated-token")
 	if err := os.WriteFile(tokenFile, []byte("aks-federated-jwt-1\n"), 0o600); err != nil {
@@ -20,26 +55,25 @@ func TestAzureEntraTokenExchange_HappyPathAndRotation(t *testing.T) {
 	}
 
 	var (
-		gotMethod, gotPath, gotContentType string
-		gotGrantType, gotClientID          string
-		gotAssertionType, gotAssertion     string
-		gotScope                           string
-		calls                              atomic.Int64
+		captured capturedEntraRequest
+		calls    atomic.Int64
 	)
 	entraSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := calls.Add(1)
-		gotMethod = r.Method
-		gotPath = r.URL.Path
-		gotContentType = r.Header.Get("Content-Type")
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, "bad form", http.StatusBadRequest)
 			return
 		}
-		gotGrantType = r.Form.Get("grant_type")
-		gotClientID = r.Form.Get("client_id")
-		gotAssertionType = r.Form.Get("client_assertion_type")
-		gotAssertion = r.Form.Get("client_assertion")
-		gotScope = r.Form.Get("scope")
+		captured = capturedEntraRequest{
+			method:        r.Method,
+			path:          r.URL.Path,
+			contentType:   r.Header.Get("Content-Type"),
+			grantType:     r.Form.Get("grant_type"),
+			clientID:      r.Form.Get("client_id"),
+			assertionType: r.Form.Get("client_assertion_type"),
+			assertion:     r.Form.Get("client_assertion"),
+			scope:         r.Form.Get("scope"),
+		}
 		w.Header().Set("Content-Type", "application/json")
 		if n == 1 {
 			_, _ = w.Write([]byte(`{"token_type":"Bearer","expires_in":3600,"access_token":"entra-v2-access-token-1"}`))
@@ -77,34 +111,10 @@ func TestAzureEntraTokenExchange_HappyPathAndRotation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first exchange: %v", err)
 	}
-	tok, ok := cred.(OIDCToken)
-	if !ok || tok.Token != "entra-v2-access-token-1" {
+	if tok, ok := cred.(OIDCToken); !ok || tok.Token != "entra-v2-access-token-1" {
 		t.Fatalf("credential = %#v, want OIDCToken{Token: entra-v2-access-token-1}", cred)
 	}
-	if gotMethod != http.MethodPost {
-		t.Errorf("method = %q, want POST", gotMethod)
-	}
-	if gotPath != "/"+tenantID+"/oauth2/v2.0/token" {
-		t.Errorf("path = %q, want /%s/oauth2/v2.0/token", gotPath, tenantID)
-	}
-	if !strings.HasPrefix(gotContentType, "application/x-www-form-urlencoded") {
-		t.Errorf("Content-Type = %q", gotContentType)
-	}
-	if gotGrantType != "client_credentials" {
-		t.Errorf("grant_type = %q", gotGrantType)
-	}
-	if gotClientID != clientID {
-		t.Errorf("client_id = %q", gotClientID)
-	}
-	if gotAssertionType != entraClientAssertionType {
-		t.Errorf("client_assertion_type = %q", gotAssertionType)
-	}
-	if gotAssertion != "aks-federated-jwt-1" {
-		t.Errorf("client_assertion = %q", gotAssertion)
-	}
-	if gotScope != audience+"/.default" {
-		t.Errorf("scope = %q, want %q", gotScope, audience+"/.default")
-	}
+	assertEntraRequest(t, captured, tenantID, clientID, "aks-federated-jwt-1", audience+"/.default")
 
 	// Simulate kubelet rotating the projected token file.
 	if err := os.WriteFile(tokenFile, []byte("aks-federated-jwt-2"), 0o600); err != nil {
@@ -117,9 +127,7 @@ func TestAzureEntraTokenExchange_HappyPathAndRotation(t *testing.T) {
 	if tok, ok := cred.(OIDCToken); !ok || tok.Token != "entra-v2-access-token-2" {
 		t.Fatalf("second credential = %#v", cred)
 	}
-	if gotAssertion != "aks-federated-jwt-2" {
-		t.Errorf("rotated client_assertion = %q, want aks-federated-jwt-2", gotAssertion)
-	}
+	assertEntraRequest(t, captured, tenantID, clientID, "aks-federated-jwt-2", audience+"/.default")
 }
 
 func TestAzureEntraTokenExchange_TLSProductionValidation(t *testing.T) {
