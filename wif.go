@@ -666,13 +666,15 @@ func azureEntraTokenSource(hc *http.Client, authorityHost, tenantID, clientID, a
 			"client_assertion":      {assertion},
 			"scope":                 {scope},
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+		// G704: authorityHost (HTTPS-only, no path/query/userinfo) and tenantID
+		// are strictly validated above, and hc refuses redirects.
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode())) //nolint:gosec
 		if err != nil {
 			return "", fmt.Errorf("%w: building Azure Entra ID token request: %w", ErrWIFTokenExchangeFailed, err)
 		}
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("Accept", "application/json")
-		resp, err := hc.Do(req)
+		resp, err := hc.Do(req) //nolint:gosec
 		if err != nil {
 			return "", fmt.Errorf("%w: Azure Entra ID token exchange: %w", ErrWIFTokenExchangeFailed, err)
 		}

@@ -324,7 +324,7 @@ func TestValidateAzureTenantIDAndClientID(t *testing.T) {
 		"..",
 		"../other",
 		"tenant/other",
-		`tenant\other`,
+		`tenant\evil`,
 		"tenant%2fother",
 		"tenant?a=1",
 		"tenant#frag",
