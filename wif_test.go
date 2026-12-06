@@ -230,10 +230,6 @@ func TestResolveWIFSource_ExchangePayloadWins(t *testing.T) {
 // TestAutoDetectWIFSource_ACloudCredentialBeatsTheDeveloperOne pins the ordering
 // guarantee every SDK shares: a real workload credential must win over a
 // developer's laptop session.
-//
-// AWS is the probe used rather than Kubernetes because the k8s step reads a
-// fixed absolute path that cannot be redirected in a test; the AWS step is the
-// same guarantee, one position later in the same chain.
 func TestAutoDetectWIFSource_ACloudCredentialBeatsTheDeveloperOne(t *testing.T) {
 	t.Setenv(developerTokenEnv, "")
 	t.Setenv(azureFederatedTokenEnv, "")
@@ -258,6 +254,118 @@ func TestAutoDetectWIFSource_ACloudCredentialBeatsTheDeveloperOne(t *testing.T) 
 	if src.direct != nil {
 		t.Fatal("the AWS path must produce an exchange source, not a direct session")
 	}
+}
+
+func TestAutoDetectWIFSourceAt_PrefersAWSAndAzureFederatedFilesOverKubernetes(t *testing.T) {
+	t.Setenv(developerTokenEnv, "")
+	dir := t.TempDir()
+	k8sPath := filepath.Join(dir, "k8s-sa-token")
+	if err := os.WriteFile(k8sPath, []byte("k8s-sa-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	awsPath := filepath.Join(dir, "aws-irsa-token")
+	if err := os.WriteFile(awsPath, []byte("aws-irsa-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	azurePath := filepath.Join(dir, "azure-federated-token")
+	if err := os.WriteFile(azurePath, []byte("azure-aks-jwt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("aws wins over k8s and azure", func(t *testing.T) {
+		t.Setenv(awsTokenEnv, awsPath)
+		t.Setenv(azureFederatedTokenEnv, azurePath)
+
+		src, err := autoDetectWIFSourceAt(context.Background(), &WIFConfig{Enabled: true}, defaultWIFAudience,
+			ExchangeTarget{ServerID: "host.westyx.dev"}, dir, k8sPath, newMetadataClient(), slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if src.provider != WIFProviderAWS {
+			t.Fatalf("provider = %q, want %q", src.provider, WIFProviderAWS)
+		}
+		cred, err := src.exchange(context.Background(), ExchangeTarget{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if oidc, ok := cred.(OIDCToken); !ok || oidc.Token != "aws-irsa-jwt" {
+			t.Fatalf("cred = %#v, want OIDCToken(aws-irsa-jwt)", cred)
+		}
+	})
+
+	t.Run("azure wins over k8s direct", func(t *testing.T) {
+		t.Setenv(awsTokenEnv, "")
+		t.Setenv(azureFederatedTokenEnv, azurePath)
+		t.Setenv(azureClientIDEnv, "")
+		t.Setenv(azureTenantIDEnv, "")
+		t.Setenv(azureAuthorityHostEnv, "")
+
+		src, err := autoDetectWIFSourceAt(context.Background(), &WIFConfig{Enabled: true}, defaultWIFAudience,
+			ExchangeTarget{ServerID: "host.westyx.dev"}, dir, k8sPath, newMetadataClient(), slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if src.provider != WIFProviderAzure {
+			t.Fatalf("provider = %q, want %q", src.provider, WIFProviderAzure)
+		}
+		cred, err := src.exchange(context.Background(), ExchangeTarget{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if oidc, ok := cred.(OIDCToken); !ok || oidc.Token != "azure-aks-jwt" {
+			t.Fatalf("cred = %#v, want OIDCToken(azure-aks-jwt)", cred)
+		}
+	})
+
+	t.Run("azure wins over k8s and routes api:// audience to Entra exchange", func(t *testing.T) {
+		t.Setenv(awsTokenEnv, "")
+		t.Setenv(azureFederatedTokenEnv, azurePath)
+		t.Setenv(azureClientIDEnv, "")
+		t.Setenv(azureTenantIDEnv, "tenant-1")
+		t.Setenv(azureAuthorityHostEnv, "https://login.microsoftonline.com")
+
+		_, err := autoDetectWIFSourceAt(context.Background(),
+			&WIFConfig{Enabled: true, Audience: "api://app-1"}, defaultWIFAudience,
+			ExchangeTarget{ServerID: "host.westyx.dev"}, dir, k8sPath, newMetadataClient(), slog.New(slog.DiscardHandler))
+		if !errors.Is(err, ErrWIFNotConfigured) || !strings.Contains(err.Error(), azureClientIDEnv) {
+			t.Fatalf("expected Entra exchange validation error naming %s, got %v", azureClientIDEnv, err)
+		}
+
+		// With valid Entra config, autoDetectWIFSourceAt returns an Azure exchange source.
+		t.Setenv(azureClientIDEnv, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+		t.Setenv(azureTenantIDEnv, "11111111-2222-3333-4444-555555555555")
+		t.Setenv(azureAuthorityHostEnv, "https://login.microsoftonline.com")
+		src, err := autoDetectWIFSourceAt(context.Background(),
+			&WIFConfig{Enabled: true, Audience: "api://app-1"}, defaultWIFAudience,
+			ExchangeTarget{ServerID: "host.westyx.dev"}, dir, k8sPath, newMetadataClient(), slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if src.provider != WIFProviderAzure || src.exchange == nil {
+			t.Fatalf("got provider=%q exchange=%v, want azure exchange", src.provider, src.exchange != nil)
+		}
+	})
+
+	t.Run("falls back to k8s when aws and azure env files are missing or stale", func(t *testing.T) {
+		t.Setenv(awsTokenEnv, filepath.Join(dir, "missing-aws"))
+		t.Setenv(azureFederatedTokenEnv, filepath.Join(dir, "missing-azure"))
+
+		src, err := autoDetectWIFSourceAt(context.Background(), &WIFConfig{Enabled: true}, defaultWIFAudience,
+			ExchangeTarget{ServerID: "host.westyx.dev"}, dir, k8sPath, newMetadataClient(), slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if src.provider != WIFProviderKubernetes {
+			t.Fatalf("provider = %q, want %q", src.provider, WIFProviderKubernetes)
+		}
+		cred, err := src.exchange(context.Background(), ExchangeTarget{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if oidc, ok := cred.(OIDCToken); !ok || oidc.Token != "k8s-sa-jwt" {
+			t.Fatalf("cred = %#v, want OIDCToken(k8s-sa-jwt)", cred)
+		}
+	})
 }
 
 func TestAutoDetectWIFSource_FallsThroughToTheDeveloperCredential(t *testing.T) {

@@ -9,7 +9,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.33.22
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.4
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.10
-	github.com/westyxdev/nexus-sdk-go v0.22.0
+	github.com/westyxdev/nexus-sdk-go v0.22.1
 )
 
 require (

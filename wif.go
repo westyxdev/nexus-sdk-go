@@ -59,8 +59,10 @@ import (
 //     performs no token exchange at all - the CLI did it - so the session is
 //     sent straight through as the bearer credential. Run
 //     "westyx dev setup --service=<name>" once to create it.
-//   - "auto"       - probe the environment in the order above and pick the
-//     first provider that matches. This is the default when Provider is "".
+//   - "auto"       - probe the environment and pick the first provider that
+//     matches (AWS IRSA / Azure Workload Identity federated token files first,
+//     then the Kubernetes projected service-account token, then GCE / Azure
+//     IMDS metadata probes). This is the default when Provider is "".
 //     "developer" is probed last, so a real cloud credential always wins over a
 //     developer's laptop session. aws_iam is NOT auto-detected: resolvable AWS
 //     credentials alone - e.g. a developer laptop with ~/.aws/credentials - are
@@ -416,10 +418,10 @@ func namedProvider(p WIFProvider) WIFProvider {
 // autoDetectWIFSource probes the environment and picks the first provider whose
 // credential material is actually present:
 //
-//  1. Kubernetes projected service-account token file
-//  2. AWS IRSA web-identity token file ($AWS_WEB_IDENTITY_TOKEN_FILE - the
+//  1. AWS IRSA web-identity token file ($AWS_WEB_IDENTITY_TOKEN_FILE - the
 //     file must exist, a stale env var alone does not select AWS)
-//  3. Azure Workload Identity projected token file ($AZURE_FEDERATED_TOKEN_FILE)
+//  2. Azure Workload Identity projected token file ($AZURE_FEDERATED_TOKEN_FILE)
+//  3. Kubernetes projected service-account token file
 //  4. GCE metadata server (live probe)
 //  5. Azure IMDS (live probe; requires an explicit api://<client-id> Audience)
 //  6. Developer credential ($WESTYX_DEV_TOKEN or the Westyx CLI's credentials
@@ -429,9 +431,10 @@ func namedProvider(p WIFProvider) WIFProvider {
 // (e.g. a developer laptop with ~/.aws/credentials) are too weak a signal.
 // Select Provider: "aws_iam" explicitly.
 func autoDetectWIFSource(ctx context.Context, cfg *WIFConfig, audience string, target ExchangeTarget, devDir string, meta *http.Client, log *slog.Logger) (*wifSource, error) {
-	if _, err := os.Stat(k8sTokenPath); err == nil {
-		return &wifSource{provider: WIFProviderKubernetes, exchange: oidcPayload(k8sTokenSource())}, nil
-	}
+	return autoDetectWIFSourceAt(ctx, cfg, audience, target, devDir, k8sTokenPath, meta, log)
+}
+
+func autoDetectWIFSourceAt(ctx context.Context, cfg *WIFConfig, audience string, target ExchangeTarget, devDir, k8sPath string, meta *http.Client, log *slog.Logger) (*wifSource, error) {
 	// G703/G304 below: the path comes from the platform's own projection variable.
 	// Reading exactly that file is what the provider is for, and the workload can
 	// already read anything its own process can - there is no privilege boundary
@@ -453,6 +456,9 @@ func autoDetectWIFSource(ctx context.Context, cfg *WIFConfig, audience string, t
 			}
 			return &wifSource{provider: WIFProviderAzure, exchange: src, meta: ownedClient}, nil
 		}
+	}
+	if _, err := os.Stat(k8sPath); err == nil {
+		return &wifSource{provider: WIFProviderKubernetes, exchange: oidcPayload(k8sTokenSourceAt(k8sPath))}, nil
 	}
 	if probeMetadata(ctx, meta, gcpProbeURL, "Metadata-Flavor", "Google") {
 		return &wifSource{provider: WIFProviderGCP, exchange: oidcPayload(gcpTokenSourceAt(meta, gcpIMDSURL, audience)), meta: meta}, nil
@@ -477,7 +483,7 @@ func autoDetectWIFSource(ctx context.Context, cfg *WIFConfig, audience string, t
 	case err == nil:
 		// Not an error - a developer laptop is exactly this case - but on a server it
 		// means no cloud identity answered, which an operator wants to see.
-		log.Warn("WIF auto-detection selected the developer credential: no Kubernetes, AWS or Azure token file, and neither the GCP metadata server nor Azure IMDS answered")
+		log.Warn("WIF auto-detection selected the developer credential: no AWS, Azure or Kubernetes token file, and neither the GCP metadata server nor Azure IMDS answered")
 		return &wifSource{provider: WIFProviderDeveloper, direct: direct}, nil
 	case errors.Is(err, errNoDeveloperCredential):
 		// Nothing on this machine - fall through to the generic error.
@@ -705,8 +711,12 @@ func azureEntraTokenSource(hc *http.Client, authorityHost, tenantID, clientID, a
 // call. The file is rotated by kubelet, so re-reading is the correct way to
 // pick up a refreshed token.
 func k8sTokenSource() TokenSourceFunc {
+	return k8sTokenSourceAt(k8sTokenPath)
+}
+
+func k8sTokenSourceAt(path string) TokenSourceFunc {
 	return func(_ context.Context) (string, error) {
-		token, err := readTokenFile(k8sTokenPath, maxTokenFileBytes)
+		token, err := readTokenFile(path, maxTokenFileBytes)
 		if err != nil {
 			return "", fmt.Errorf("%w: reading the k8s service-account token: %w", ErrWIFNotConfigured, err)
 		}
