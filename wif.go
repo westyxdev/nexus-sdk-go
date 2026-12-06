@@ -431,10 +431,28 @@ func namedProvider(p WIFProvider) WIFProvider {
 // (e.g. a developer laptop with ~/.aws/credentials) are too weak a signal.
 // Select Provider: "aws_iam" explicitly.
 func autoDetectWIFSource(ctx context.Context, cfg *WIFConfig, audience string, target ExchangeTarget, devDir string, meta *http.Client, log *slog.Logger) (*wifSource, error) {
-	return autoDetectWIFSourceAt(ctx, cfg, audience, target, devDir, k8sTokenPath, meta, log)
+	return autoDetectWIFSourceAt(ctx, autoDetectParams{
+		cfg:      cfg,
+		audience: audience,
+		target:   target,
+		devDir:   devDir,
+		k8sPath:  k8sTokenPath,
+		meta:     meta,
+		log:      log,
+	})
 }
 
-func autoDetectWIFSourceAt(ctx context.Context, cfg *WIFConfig, audience string, target ExchangeTarget, devDir, k8sPath string, meta *http.Client, log *slog.Logger) (*wifSource, error) {
+type autoDetectParams struct {
+	cfg      *WIFConfig
+	audience string
+	target   ExchangeTarget
+	devDir   string
+	k8sPath  string
+	meta     *http.Client
+	log      *slog.Logger
+}
+
+func autoDetectWIFSourceAt(ctx context.Context, p autoDetectParams) (*wifSource, error) {
 	// G703/G304 below: the path comes from the platform's own projection variable.
 	// Reading exactly that file is what the provider is for, and the workload can
 	// already read anything its own process can - there is no privilege boundary
@@ -446,44 +464,44 @@ func autoDetectWIFSourceAt(ctx context.Context, cfg *WIFConfig, audience string,
 	}
 	if path := os.Getenv(azureFederatedTokenEnv); path != "" {
 		if _, err := os.Stat(path); err == nil { //nolint:gosec
-			src, ownedClient, err := resolveAzureExchangeSource(cfg, meta, nil, false)
+			src, ownedClient, err := resolveAzureExchangeSource(p.cfg, p.meta, nil, false)
 			if err != nil {
-				meta.CloseIdleConnections()
+				p.meta.CloseIdleConnections()
 				return nil, err
 			}
-			if ownedClient != meta {
-				meta.CloseIdleConnections()
+			if ownedClient != p.meta {
+				p.meta.CloseIdleConnections()
 			}
 			return &wifSource{provider: WIFProviderAzure, exchange: src, meta: ownedClient}, nil
 		}
 	}
-	if _, err := os.Stat(k8sPath); err == nil {
-		return &wifSource{provider: WIFProviderKubernetes, exchange: oidcPayload(k8sTokenSourceAt(k8sPath))}, nil
+	if _, err := os.Stat(p.k8sPath); err == nil {
+		return &wifSource{provider: WIFProviderKubernetes, exchange: oidcPayload(k8sTokenSourceAt(p.k8sPath))}, nil
 	}
-	if probeMetadata(ctx, meta, gcpProbeURL, "Metadata-Flavor", "Google") {
-		return &wifSource{provider: WIFProviderGCP, exchange: oidcPayload(gcpTokenSourceAt(meta, gcpIMDSURL, audience)), meta: meta}, nil
+	if probeMetadata(ctx, p.meta, gcpProbeURL, "Metadata-Flavor", "Google") {
+		return &wifSource{provider: WIFProviderGCP, exchange: oidcPayload(gcpTokenSourceAt(p.meta, gcpIMDSURL, p.audience)), meta: p.meta}, nil
 	}
-	if probeMetadata(ctx, meta, azureProbeURL, "Metadata", "true") {
-		src, ownedClient, err := resolveAzureExchangeSource(cfg, meta, nil, false)
+	if probeMetadata(ctx, p.meta, azureProbeURL, "Metadata", "true") {
+		src, ownedClient, err := resolveAzureExchangeSource(p.cfg, p.meta, nil, false)
 		if err != nil {
-			meta.CloseIdleConnections()
+			p.meta.CloseIdleConnections()
 			return nil, err
 		}
-		if ownedClient != meta {
-			meta.CloseIdleConnections()
+		if ownedClient != p.meta {
+			p.meta.CloseIdleConnections()
 		}
 		return &wifSource{provider: WIFProviderAzure, exchange: src, meta: ownedClient}, nil
 	}
-	meta.CloseIdleConnections()
+	p.meta.CloseIdleConnections()
 
 	// developer is always last: a real cloud credential must win over a
 	// developer's laptop session, in every SDK.
-	direct, err := developerSourceFor(devDir, target)
+	direct, err := developerSourceFor(p.devDir, p.target)
 	switch {
 	case err == nil:
 		// Not an error - a developer laptop is exactly this case - but on a server it
 		// means no cloud identity answered, which an operator wants to see.
-		log.Warn("WIF auto-detection selected the developer credential: no AWS, Azure or Kubernetes token file, and neither the GCP metadata server nor Azure IMDS answered")
+		p.log.Warn("WIF auto-detection selected the developer credential: no AWS, Azure or Kubernetes token file, and neither the GCP metadata server nor Azure IMDS answered")
 		return &wifSource{provider: WIFProviderDeveloper, direct: direct}, nil
 	case errors.Is(err, errNoDeveloperCredential):
 		// Nothing on this machine - fall through to the generic error.
