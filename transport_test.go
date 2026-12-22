@@ -154,19 +154,22 @@ func startConnectProxy(t *testing.T) (port int, connectCount *atomic.Int64, last
 	return ln.Addr().(*net.TCPAddr).Port, &count, &target
 }
 
-func TestClient_SyncStreamAndTokenExchange_ThroughConnectProxyAndCustomCA(t *testing.T) {
-	caPath, cert := generateTestCAAndServerCert(t)
-	proxyPort, connectCount, lastTarget := startConnectProxy(t)
+type proxyTestBackend struct {
+	srv             *httptest.Server
+	exchanged       atomic.Int64
+	streamConnected atomic.Int64
+	sseSent         chan struct{}
+}
 
-	var exchanged atomic.Int64
+func startProxyTestBackend(t *testing.T, cert tls.Certificate) *proxyTestBackend {
+	t.Helper()
+	b := &proxyTestBackend{sseSent: make(chan struct{})}
 	var synced atomic.Int64
-	var streamConnected atomic.Int64
 	var updated atomic.Bool
-	sseSent := make(chan struct{})
 
 	mux := http.NewServeMux()
-	mux.HandleFunc(tokenExchangePath, func(w http.ResponseWriter, r *http.Request) {
-		exchanged.Add(1)
+	mux.HandleFunc(tokenExchangePath, func(w http.ResponseWriter, _ *http.Request) {
+		b.exchanged.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"session_token": "sess-via-proxy",
@@ -179,9 +182,8 @@ func TestClient_SyncStreamAndTokenExchange_ThroughConnectProxyAndCustomCA(t *tes
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
-		n := synced.Add(1)
 		val := "v1"
-		if updated.Load() || n > 1 {
+		if updated.Load() || synced.Add(1) > 1 {
 			val = "v2"
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -203,30 +205,50 @@ func TestClient_SyncStreamAndTokenExchange_ThroughConnectProxyAndCustomCA(t *tes
 		w.WriteHeader(http.StatusOK)
 		flusher := w.(http.Flusher)
 		flusher.Flush()
-		if streamConnected.Add(1) == 1 {
+		if b.streamConnected.Add(1) == 1 {
 			updated.Store(true)
 			_, _ = w.Write([]byte("event: config.updated\ndata: {}\n\n"))
 			flusher.Flush()
-			close(sseSent)
+			close(b.sseSent)
 		}
 		<-r.Context().Done()
 	})
 
-	srv := httptest.NewUnstartedServer(mux)
-	srv.TLS = &tls.Config{
+	b.srv = httptest.NewUnstartedServer(mux)
+	b.srv.TLS = &tls.Config{
 		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{cert},
 	}
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
+	b.srv.StartTLS()
+	t.Cleanup(b.srv.Close)
+	return b
+}
 
-	t.Setenv(ClosedNetworkEnv, "")
-	t.Setenv(ProxyPortEnv, "")
-	t.Setenv(ProxyURLEnv, "")
-	t.Setenv(CACertEnv, "")
+func waitForConfigValue(t *testing.T, c *Client, key, want string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if v, ok := c.GetConfig(key); ok && v == want {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if v, ok := c.GetConfig(key); ok && v == want {
+		return
+	}
+	v, ok := c.GetConfig(key)
+	t.Fatalf("%s = %v (ok=%v), want %s after SSE update", key, v, ok, want)
+}
+
+func TestClient_SyncStreamAndTokenExchange_ThroughConnectProxyAndCustomCA(t *testing.T) {
+	caPath, cert := generateTestCAAndServerCert(t)
+	proxyPort, connectCount, lastTarget := startConnectProxy(t)
+	backend := startProxyTestBackend(t, cert)
+
+	clearClosedNetworkEnv(t)
 
 	c, err := NewClient(t.Context(), Config{
-		BaseURL:       srv.URL,
+		BaseURL:       backend.srv.URL,
 		ClosedNetwork: boolPtr(true),
 		ProxyPort:     intPtr(proxyPort),
 		CACertFile:    caPath,
@@ -243,31 +265,22 @@ func TestClient_SyncStreamAndTokenExchange_ThroughConnectProxyAndCustomCA(t *tes
 	t.Cleanup(func() { _ = c.Close() })
 
 	select {
-	case <-sseSent:
+	case <-backend.sseSent:
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for SSE stream connection through CONNECT proxy")
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if v, ok := c.GetConfig("greeting"); ok && v == "v2" {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if v, ok := c.GetConfig("greeting"); !ok || v != "v2" {
-		t.Fatalf("greeting = %v (ok=%v), want v2 after SSE update", v, ok)
-	}
-	if exchanged.Load() < 1 {
+	waitForConfigValue(t, c, "greeting", "v2")
+	if backend.exchanged.Load() < 1 {
 		t.Fatal("expected /v1/auth/token-exchange to be called")
 	}
-	if streamConnected.Load() < 1 {
+	if backend.streamConnected.Load() < 1 {
 		t.Fatal("expected /v1/stream to connect")
 	}
 	if connectCount.Load() < 2 {
 		t.Fatalf("expected at least 2 CONNECT tunnels (request + stream), got %d", connectCount.Load())
 	}
-	u, _ := url.Parse(srv.URL)
+	u, _ := url.Parse(backend.srv.URL)
 	if got := lastTarget.Load().(string); got != u.Host {
 		t.Fatalf("CONNECT target = %q, want %q", got, u.Host)
 	}
