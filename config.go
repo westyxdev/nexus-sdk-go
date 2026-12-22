@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,6 +19,8 @@ type resolvedConfig struct {
 	ttl         time.Duration
 	schedule    []time.Duration
 	idleTimeout time.Duration
+	proxyURL    *url.URL
+	caCertFile  string
 }
 
 // resolveEndpoint takes the endpoint from the field, else from ServiceEndpointEnv,
@@ -139,7 +142,141 @@ func resolveConfig(cfg Config) (resolvedConfig, error) {
 	}
 
 	out.idleTimeout = resolveStreamIdleTimeout(cfg.StreamIdleTimeout)
+	if out.proxyURL, out.caCertFile, err = resolveClosedNetwork(cfg, out.url); err != nil {
+		return out, err
+	}
 	return out, nil
+}
+
+// resolveClosedNetwork applies per-field ADR 0010 precedence (explicit Config >
+// environment variable > default) for proxy and custom Root CA settings.
+func resolveClosedNetwork(cfg Config, endpointURL *url.URL) (*url.URL, string, error) {
+	proxyPort, err := resolveProxyPort(cfg.ProxyPort)
+	if err != nil {
+		return nil, "", err
+	}
+
+	closedNetwork, err := resolveClosedNetworkBool(cfg.ClosedNetwork)
+	if err != nil {
+		return nil, "", err
+	}
+
+	explicitProxy := strings.TrimSpace(cfg.ProxyURL)
+	if explicitProxy != "" && cfg.ClosedNetwork != nil && !*cfg.ClosedNetwork {
+		return nil, "", fmt.Errorf("nexus: conflicting configuration - Config.ProxyURL cannot be set when Config.ClosedNetwork is false")
+	}
+
+	caCertFile := strings.TrimSpace(cfg.CACertFile)
+	if caCertFile == "" {
+		caCertFile = strings.TrimSpace(os.Getenv(CACertEnv))
+	}
+
+	var proxyURL *url.URL
+	if cfg.ClosedNetwork != nil && !*cfg.ClosedNetwork {
+		// Explicit false disables proxy routing even if env vars are set.
+		proxyURL = nil
+	} else if explicitProxy != "" {
+		proxyURL, err = parseProxyURL(explicitProxy, "ProxyURL")
+		if err != nil {
+			return nil, "", err
+		}
+	} else if envProxy := strings.TrimSpace(os.Getenv(ProxyURLEnv)); envProxy != "" {
+		proxyURL, err = parseProxyURL(envProxy, ProxyURLEnv)
+		if err != nil {
+			return nil, "", err
+		}
+	} else if closedNetwork {
+		proxyURL = &url.URL{
+			Scheme: "http",
+			Host:   net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort)),
+		}
+	}
+
+	if proxyURL != nil && !strings.EqualFold(endpointURL.Scheme, "https") {
+		return nil, "", fmt.Errorf("nexus: BaseURL must use https when closed-network proxy mode is active (got %q)", redactedEndpoint(endpointURL))
+	}
+
+	if cfg.HTTPClient != nil && (proxyURL != nil || caCertFile != "") {
+		return nil, "", errors.New("nexus: Config.HTTPClient cannot be combined with an active closed-network proxy or custom CA certificate")
+	}
+
+	return proxyURL, caCertFile, nil
+}
+
+func resolveProxyPort(explicit *int) (int, error) {
+	if explicit != nil {
+		if *explicit < 1 || *explicit > 65535 {
+			return 0, fmt.Errorf("nexus: ProxyPort must be between 1 and 65535 (got %d)", *explicit)
+		}
+		return *explicit, nil
+	}
+	raw := strings.TrimSpace(os.Getenv(ProxyPortEnv))
+	if raw == "" {
+		return DefaultProxyPort, nil
+	}
+	port, err := strconv.Atoi(raw)
+	if err != nil || port < 1 || port > 65535 {
+		return 0, fmt.Errorf("nexus: %s must be an integer between 1 and 65535", ProxyPortEnv)
+	}
+	return port, nil
+}
+
+func resolveClosedNetworkBool(explicit *bool) (bool, error) {
+	if explicit != nil {
+		return *explicit, nil
+	}
+	raw := strings.TrimSpace(os.Getenv(ClosedNetworkEnv))
+	if raw == "" {
+		return false, nil
+	}
+	val, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("nexus: %s must be a boolean (true/false/1/0)", ClosedNetworkEnv)
+	}
+	return val, nil
+}
+
+func parseProxyURL(raw, source string) (*url.URL, error) {
+	if strings.Contains(raw, "@") {
+		return nil, fmt.Errorf("nexus: invalid %s: userinfo credentials are not allowed in proxy URLs", source)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("nexus: invalid %s: it does not parse as a URL", source)
+	}
+	switch {
+	case u.User != nil:
+		return nil, fmt.Errorf("nexus: invalid %s: userinfo credentials are not allowed in proxy URLs", source)
+	case u.RawQuery != "" || u.ForceQuery:
+		return nil, fmt.Errorf("nexus: invalid %s %q: a query string is not allowed", source, redactedProxyOrigin(u))
+	case u.Fragment != "" || strings.Contains(raw, "#"):
+		return nil, fmt.Errorf("nexus: invalid %s %q: a fragment is not allowed", source, redactedProxyOrigin(u))
+	case u.Opaque != "" || u.Host == "" || u.Hostname() == "":
+		return nil, fmt.Errorf("nexus: invalid %s: a host is required", source)
+	case !strings.EqualFold(u.Scheme, "http"):
+		return nil, fmt.Errorf("nexus: invalid %s: only http:// proxy URLs are supported", source)
+	case u.Path != "" && u.Path != "/":
+		return nil, fmt.Errorf("nexus: invalid %s %q: a path is not allowed", source, redactedProxyOrigin(u))
+	}
+	if portStr := u.Port(); portStr != "" {
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("nexus: invalid %s %q: port must be between 1 and 65535", source, redactedProxyOrigin(u))
+		}
+	}
+	u.Path = ""
+	u.RawPath = ""
+	return u, nil
+}
+
+// redactedProxyOrigin renders scheme and host only (never userinfo, path, query,
+// or fragment) so a rejected proxy URL cannot leak credentials placed in a path.
+func redactedProxyOrigin(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	safe := url.URL{Scheme: u.Scheme, Host: u.Host}
+	return safe.String()
 }
 
 // resolveTTL applies the TTL default and rejects a value that cannot be meant.

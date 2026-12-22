@@ -269,3 +269,19 @@ func TestConfig_StringRedactsEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestConfig_RedactsProxyURLUserinfo(t *testing.T) {
+	t.Parallel()
+	cfg := Config{
+		BaseURL:  "https://svc.westyx.dev",
+		APIKey:   redactionAPIKey,
+		ProxyURL: "http://proxyuser:proxypass@127.0.0.1:24790",
+	}
+	for _, s := range renderEverywhere(t, cfg) {
+		for _, leak := range []string{"proxyuser", "proxypass", redactionAPIKey} {
+			if strings.Contains(s, leak) {
+				t.Errorf("a Config rendering carries %q: %q", leak, s)
+			}
+		}
+	}
+}

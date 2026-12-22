@@ -48,6 +48,23 @@ newCheckout := client.GetFlag("new.checkout", false)
 `NewClient` performs the first sync and starts the live stream; `Close` stops it and removes the
 client's file-type secrets. Every read is served from memory.
 
+## Closed-network proxy & custom Root CA
+
+For self-hosted deployments behind a `wxnet-sidecar` HTTP/1.1 `CONNECT` proxy or a private Root CA,
+configure `nexus.Config` or the matching environment variables (explicit config fields take
+precedence over environment variables):
+
+| Field | Env Var | Default | Notes |
+|---|---|---|---|
+| `ClosedNetwork *bool` | `WESTYX_CLOSED_NETWORK` | `false` | Routes Nexus HTTP, SSE, and token-exchange calls via `http://127.0.0.1:<ProxyPort>` unless `ProxyURL` / `WESTYX_PROXY_URL` is set. Explicit `false` overrides env vars; conflicts with explicit `ProxyURL`. |
+| `ProxyPort *int` | `WESTYX_PROXY_PORT` | `24790` | Loopback port (`1..65535`). Validated even when proxy mode is disabled. |
+| `ProxyURL string` | `WESTYX_PROXY_URL` | unset | `http://` only (no userinfo, query, fragment, or path). Implicitly enables proxy mode. |
+| `CACertFile string` | `WESTYX_CA_CERT` | unset | PEM bundle appended to the system root pool. Usable standalone without a proxy. |
+
+Proxy mode requires an `https://` `BaseURL`, and neither an active proxy nor `CACertFile` may be
+combined with a custom `Config.HTTPClient`. Cloud metadata/IMDS and Entra ID token fetchers never
+inherit the Nexus proxy or custom Root CA.
+
 ## Building from source
 
 ```sh

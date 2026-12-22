@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -162,6 +161,32 @@ type Config struct {
 	// silent fall-back to the default - a schedule the SDK quietly rewrote would
 	// look accepted while behaving differently from what was written.
 	SSEReconnectCooldown []int
+
+	// ClosedNetwork routes Nexus HTTP, SSE, and token-exchange traffic through
+	// http://127.0.0.1:<ProxyPort> unless ProxyURL or WESTYX_PROXY_URL overrides
+	// it. When nil, NewClient reads ClosedNetworkEnv. Explicit false disables
+	// the Nexus proxy even when environment variables are set, and conflicts with
+	// an explicit ProxyURL. Requires an https:// BaseURL and cannot be combined
+	// with a custom HTTPClient.
+	ClosedNetwork *bool
+
+	// ProxyPort overrides the loopback port used in closed-network mode. When
+	// nil, NewClient reads ProxyPortEnv, defaulting to DefaultProxyPort (24790).
+	// Always validated to be in 1..65535 even when proxy mode is disabled.
+	ProxyPort *int
+
+	// ProxyURL overrides the Nexus HTTP/1.1 CONNECT proxy URL (e.g.
+	// "http://wxnet-sidecar:24790"). When empty, NewClient reads ProxyURLEnv.
+	// Only http:// without userinfo, query, fragment, or path (other than "/")
+	// is accepted. Setting ProxyURL implicitly enables proxy mode, requires an
+	// https:// BaseURL, and cannot be combined with a custom HTTPClient.
+	ProxyURL string
+
+	// CACertFile is a path to a PEM bundle of additional root CA certificates
+	// appended to the system pool for verifying Nexus TLS certificates. When
+	// empty, NewClient reads CACertEnv. Usable standalone without a proxy, and
+	// cannot be combined with a custom HTTPClient.
+	CACertFile string
 
 	// testPollingSchedule bypasses SSEReconnectCooldown and its one-minute floor
 	// so the package's own tests can exercise reconnects without waiting minutes.
@@ -459,6 +484,23 @@ type Client struct {
 // Config.BaseURL is empty; `westyx dev run` sets it for the script's service.
 const ServiceEndpointEnv = "WESTYX_SERVICE_ENDPOINT"
 
+const (
+	// ClosedNetworkEnv enables closed-network HTTP/1.1 CONNECT proxy mode when
+	// Config.ClosedNetwork is nil.
+	ClosedNetworkEnv = "WESTYX_CLOSED_NETWORK"
+	// ProxyPortEnv overrides the loopback proxy port (1..65535) when
+	// Config.ProxyPort is nil.
+	ProxyPortEnv = "WESTYX_PROXY_PORT"
+	// ProxyURLEnv specifies an http:// CONNECT proxy URL when Config.ProxyURL is
+	// empty.
+	ProxyURLEnv = "WESTYX_PROXY_URL"
+	// CACertEnv specifies a PEM root CA bundle path when Config.CACertFile is
+	// empty.
+	CACertEnv = "WESTYX_CA_CERT"
+	// DefaultProxyPort is the default loopback port for wxnet-sidecar.
+	DefaultProxyPort = 24790
+)
+
 // NewClient creates and initialises a new Nexus client.
 //
 // It performs a blocking Sync() call to populate the local cache before
@@ -499,8 +541,14 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 
 	ownsClients := cfg.HTTPClient == nil
 	var httpClient *http.Client
+	var transportOpts transportOptions
 	if ownsClients {
-		httpClient = &http.Client{Timeout: 10 * time.Second, Transport: newTransport()}
+		rootCAs, err := loadRootCAs(settings.caCertFile)
+		if err != nil {
+			return nil, err
+		}
+		transportOpts = transportOptions{ProxyURL: settings.proxyURL, RootCAs: rootCAs}
+		httpClient = &http.Client{Timeout: 10 * time.Second, Transport: newTransport(transportOpts)}
 	} else {
 		// A copy, because the value belongs to the consumer: the SDK sets its own
 		// redirect policy and cookie handling below and must not change the
@@ -527,7 +575,7 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 		// On an SDK-owned transport, also bound the phase before the first byte:
 		// a server that completes the TCP and TLS handshake and then sends no
 		// response header would otherwise hold the connect open indefinitely.
-		streamClient.Transport = newStreamTransport()
+		streamClient.Transport = newStreamTransport(transportOpts)
 	}
 
 	// Every error path from here on has to release what the SDK just built: the
@@ -640,36 +688,6 @@ func NewClient(ctx context.Context, cfg Config) (*Client, error) {
 func refuseRedirect(req *http.Request, via []*http.Request) error {
 	return fmt.Errorf("nexus: refusing to follow a redirect to %q (from %q): a Nexus endpoint does not redirect, and following one would send the API key to another host",
 		req.URL.Redacted(), via[len(via)-1].URL.Redacted())
-}
-
-// newTransport returns the transport for the SDK's own request client.
-//
-// The SDK does not use http.DefaultTransport: it is process-global, so the SDK's
-// traffic would share a connection pool - and its tuning - with everything else
-// the application does. An SDK-owned transport keeps the two independent.
-func newTransport() *http.Transport {
-	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          8,
-		MaxIdleConnsPerHost:   4,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
-}
-
-// newStreamTransport returns the transport for the SDK's SSE client. It adds a
-// ResponseHeaderTimeout, which the request transport must not have (a slow sync
-// is not a failure) but the stream needs: without it a connect that completes the
-// handshakes and then receives no response header never returns.
-func newStreamTransport() *http.Transport {
-	t := newTransport()
-	t.MaxIdleConns = 2
-	t.MaxIdleConnsPerHost = 1
-	t.ResponseHeaderTimeout = 30 * time.Second
-	return t
 }
 
 // recoverWorker absorbs a panic on one of the SDK's own background goroutines and
