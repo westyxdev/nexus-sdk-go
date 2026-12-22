@@ -174,252 +174,208 @@ func TestNewClient_StripsConsumerCookieJar(t *testing.T) {
 func boolPtr(v bool) *bool { return &v }
 func intPtr(v int) *int    { return &v }
 
+func clearClosedNetworkEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv(ClosedNetworkEnv, "")
+	t.Setenv(ProxyPortEnv, "")
+	t.Setenv(ProxyURLEnv, "")
+	t.Setenv(CACertEnv, "")
+}
+
+func assertResolvedProxy(t *testing.T, got *url.URL, want string) {
+	t.Helper()
+	if want == "" {
+		if got != nil {
+			t.Fatalf("proxyURL = %v, want nil", got)
+		}
+		return
+	}
+	if got == nil || got.String() != want {
+		t.Fatalf("proxyURL = %v, want %s", got, want)
+	}
+}
+
+func assertErrorRedacts(t *testing.T, name string, err error, secrets []string) {
+	t.Helper()
+	for _, sec := range secrets {
+		if strings.Contains(err.Error(), sec) {
+			t.Errorf("%s: error %q leaks %q", name, err, sec)
+		}
+	}
+}
+
+type closedNetworkCase struct {
+	name      string
+	env       map[string]string
+	cfg       Config
+	wantProxy string
+	wantCA    string
+	wantErr   bool
+}
+
+func runClosedNetworkCase(t *testing.T, tc closedNetworkCase) {
+	t.Helper()
+	clearClosedNetworkEnv(t)
+	for k, v := range tc.env {
+		t.Setenv(k, v)
+	}
+	got, err := resolveConfig(tc.cfg)
+	if tc.wantErr {
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("resolveConfig = %v", err)
+	}
+	assertResolvedProxy(t, got.proxyURL, tc.wantProxy)
+	if got.caCertFile != tc.wantCA {
+		t.Fatalf("caCertFile = %q, want %q", got.caCertFile, tc.wantCA)
+	}
+}
+
 func TestResolveConfig_ClosedNetworkPrecedence(t *testing.T) {
 	const httpsBase = "https://svc.westyx.dev"
+	cases := []closedNetworkCase{
+		{name: "defaults unset", cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}},
+		{name: "env true", env: map[string]string{ClosedNetworkEnv: "true"}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}, wantProxy: "http://127.0.0.1:24790"},
+		{name: "env 1", env: map[string]string{ClosedNetworkEnv: "1"}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}, wantProxy: "http://127.0.0.1:24790"},
+		{name: "env TRUE", env: map[string]string{ClosedNetworkEnv: "TRUE"}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}, wantProxy: "http://127.0.0.1:24790"},
+		{name: "env trimmed true", env: map[string]string{ClosedNetworkEnv: "  true  "}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}, wantProxy: "http://127.0.0.1:24790"},
+		{name: "env false", env: map[string]string{ClosedNetworkEnv: "false"}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}},
+		{name: "env 0", env: map[string]string{ClosedNetworkEnv: "0"}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}},
+		{name: "env FALSE", env: map[string]string{ClosedNetworkEnv: "FALSE"}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}},
+		{name: "env whitespace", env: map[string]string{ClosedNetworkEnv: "   "}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}},
+		{name: "env proxy port", env: map[string]string{ClosedNetworkEnv: "true", ProxyPortEnv: "  18080  "}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}, wantProxy: "http://127.0.0.1:18080"},
+		{name: "explicit proxy port overrides env", env: map[string]string{ClosedNetworkEnv: "true", ProxyPortEnv: "18080"}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey, ProxyPort: intPtr(19090)}, wantProxy: "http://127.0.0.1:19090"},
+		{name: "env proxy url implicitly enables", env: map[string]string{ProxyURLEnv: "  http://wxnet-sidecar:24790/  "}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey}, wantProxy: "http://wxnet-sidecar:24790"},
+		{name: "explicit ClosedNetwork true honors env ProxyURL", env: map[string]string{ProxyURLEnv: "http://wxnet-sidecar:24790"}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey, ClosedNetwork: boolPtr(true)}, wantProxy: "http://wxnet-sidecar:24790"},
+		{name: "explicit ProxyURL overrides env ProxyURL", env: map[string]string{ClosedNetworkEnv: "true", ProxyURLEnv: "http://env-sidecar:24790"}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey, ProxyURL: "http://explicit-sidecar:25000"}, wantProxy: "http://explicit-sidecar:25000"},
+		{name: "explicit ClosedNetwork false overrides env vars", env: map[string]string{ClosedNetworkEnv: "true", ProxyURLEnv: "http://env-sidecar:24790"}, cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey, ClosedNetwork: boolPtr(false)}},
+		{name: "explicit ProxyURL with ClosedNetwork false conflicts", cfg: Config{BaseURL: httpsBase, APIKey: hardeningKey, ClosedNetwork: boolPtr(false), ProxyURL: "http://wxnet-sidecar:24790"}, wantErr: true},
+	}
 
-	t.Run("defaults unset", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "")
-		t.Setenv(ProxyPortEnv, "")
-		t.Setenv(ProxyURLEnv, "")
-		t.Setenv(CACertEnv, "")
-		got, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey})
-		if err != nil {
-			t.Fatalf("resolveConfig = %v", err)
-		}
-		if got.proxyURL != nil || got.caCertFile != "" {
-			t.Fatalf("got proxyURL=%v caCertFile=%q, want nil and empty", got.proxyURL, got.caCertFile)
-		}
-	})
-
-	t.Run("env closed network true variants use default port", func(t *testing.T) {
-		for _, val := range []string{"true", "1", "TRUE", "  true  "} {
-			t.Setenv(ClosedNetworkEnv, val)
-			t.Setenv(ProxyPortEnv, "")
-			t.Setenv(ProxyURLEnv, "")
-			got, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey})
-			if err != nil {
-				t.Fatalf("val=%q: resolveConfig = %v", val, err)
-			}
-			want := "http://127.0.0.1:24790"
-			if got.proxyURL == nil || got.proxyURL.String() != want {
-				t.Fatalf("val=%q: proxyURL = %v, want %s", val, got.proxyURL, want)
-			}
-		}
-	})
-
-	t.Run("env closed network false variants disable", func(t *testing.T) {
-		for _, val := range []string{"false", "0", "FALSE", "   "} {
-			t.Setenv(ClosedNetworkEnv, val)
-			t.Setenv(ProxyPortEnv, "")
-			t.Setenv(ProxyURLEnv, "")
-			got, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey})
-			if err != nil {
-				t.Fatalf("val=%q: resolveConfig = %v", val, err)
-			}
-			if got.proxyURL != nil {
-				t.Fatalf("val=%q: proxyURL = %v, want nil", val, got.proxyURL)
-			}
-		}
-	})
-
-	t.Run("env proxy port and explicit override", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "true")
-		t.Setenv(ProxyPortEnv, "  18080  ")
-		t.Setenv(ProxyURLEnv, "")
-		got, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey})
-		if err != nil {
-			t.Fatalf("resolveConfig = %v", err)
-		}
-		if got.proxyURL == nil || got.proxyURL.String() != "http://127.0.0.1:18080" {
-			t.Fatalf("proxyURL = %v, want http://127.0.0.1:18080", got.proxyURL)
-		}
-
-		got, err = resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey, ProxyPort: intPtr(19090)})
-		if err != nil {
-			t.Fatalf("resolveConfig explicit port = %v", err)
-		}
-		if got.proxyURL == nil || got.proxyURL.String() != "http://127.0.0.1:19090" {
-			t.Fatalf("proxyURL = %v, want http://127.0.0.1:19090", got.proxyURL)
-		}
-	})
-
-	t.Run("env proxy url implicitly enables proxy", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "")
-		t.Setenv(ProxyPortEnv, "")
-		t.Setenv(ProxyURLEnv, "  http://wxnet-sidecar:24790/  ")
-		got, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey})
-		if err != nil {
-			t.Fatalf("resolveConfig = %v", err)
-		}
-		if got.proxyURL == nil || got.proxyURL.String() != "http://wxnet-sidecar:24790" {
-			t.Fatalf("proxyURL = %v, want http://wxnet-sidecar:24790", got.proxyURL)
-		}
-	})
-
-	t.Run("explicit ClosedNetwork true honors env WESTYX_PROXY_URL", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "")
-		t.Setenv(ProxyPortEnv, "")
-		t.Setenv(ProxyURLEnv, "http://wxnet-sidecar:24790")
-		got, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey, ClosedNetwork: boolPtr(true)})
-		if err != nil {
-			t.Fatalf("resolveConfig = %v", err)
-		}
-		if got.proxyURL == nil || got.proxyURL.String() != "http://wxnet-sidecar:24790" {
-			t.Fatalf("proxyURL = %v, want http://wxnet-sidecar:24790", got.proxyURL)
-		}
-	})
-
-	t.Run("explicit ProxyURL overrides env WESTYX_PROXY_URL", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "true")
-		t.Setenv(ProxyURLEnv, "http://env-sidecar:24790")
-		got, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey, ProxyURL: "http://explicit-sidecar:25000"})
-		if err != nil {
-			t.Fatalf("resolveConfig = %v", err)
-		}
-		if got.proxyURL == nil || got.proxyURL.String() != "http://explicit-sidecar:25000" {
-			t.Fatalf("proxyURL = %v, want http://explicit-sidecar:25000", got.proxyURL)
-		}
-	})
-
-	t.Run("explicit ClosedNetwork false disables proxy even with env vars set", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "true")
-		t.Setenv(ProxyURLEnv, "http://env-sidecar:24790")
-		got, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey, ClosedNetwork: boolPtr(false)})
-		if err != nil {
-			t.Fatalf("resolveConfig = %v", err)
-		}
-		if got.proxyURL != nil {
-			t.Fatalf("proxyURL = %v, want nil when ClosedNetwork is explicitly false", got.proxyURL)
-		}
-	})
-
-	t.Run("explicit ProxyURL with explicit ClosedNetwork false fails closed", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "")
-		t.Setenv(ProxyURLEnv, "")
-		_, err := resolveConfig(Config{
-			BaseURL:       httpsBase,
-			APIKey:        hardeningKey,
-			ClosedNetwork: boolPtr(false),
-			ProxyURL:      "http://wxnet-sidecar:24790",
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runClosedNetworkCase(t, tc)
 		})
+	}
+}
+
+func TestResolveConfig_CACertStandalone(t *testing.T) {
+	const httpsBase = "https://svc.westyx.dev"
+	clearClosedNetworkEnv(t)
+	t.Setenv(CACertEnv, "  /tmp/env-ca.pem  ")
+
+	got, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey})
+	if err != nil {
+		t.Fatalf("resolveConfig = %v", err)
+	}
+	assertResolvedProxy(t, got.proxyURL, "")
+	if got.caCertFile != "/tmp/env-ca.pem" {
+		t.Fatalf("caCertFile = %q, want /tmp/env-ca.pem", got.caCertFile)
+	}
+
+	got, err = resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey, CACertFile: "  /tmp/cfg-ca.pem  "})
+	if err != nil {
+		t.Fatalf("resolveConfig override = %v", err)
+	}
+	if got.caCertFile != "/tmp/cfg-ca.pem" {
+		t.Fatalf("caCertFile = %q, want /tmp/cfg-ca.pem", got.caCertFile)
+	}
+}
+
+func TestResolveConfig_RejectsInvalidExplicitProxyPort(t *testing.T) {
+	const httpsBase = "https://svc.westyx.dev"
+	clearClosedNetworkEnv(t)
+	for _, port := range []int{0, -1, 65536} {
+		for _, cfg := range []Config{
+			{BaseURL: httpsBase, APIKey: hardeningKey, ClosedNetwork: boolPtr(false), ProxyPort: intPtr(port)},
+			{BaseURL: httpsBase, APIKey: hardeningKey, ProxyURL: "http://sidecar:24790", ProxyPort: intPtr(port)},
+		} {
+			if _, err := resolveConfig(cfg); err == nil {
+				t.Errorf("port=%d cfg=%+v: expected error", port, cfg)
+			}
+		}
+	}
+}
+
+func TestResolveConfig_RejectsInvalidEnvProxyPort(t *testing.T) {
+	const httpsBase = "https://svc.westyx.dev"
+	clearClosedNetworkEnv(t)
+	t.Setenv(ClosedNetworkEnv, "false")
+	for _, raw := range []string{"0", "-5", "65536", "abc", "12.3"} {
+		t.Setenv(ProxyPortEnv, raw)
+		if _, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey}); err == nil {
+			t.Errorf("WESTYX_PROXY_PORT=%q: expected error", raw)
+		}
+	}
+}
+
+func TestResolveConfig_RejectsInvalidEnvClosedNetwork(t *testing.T) {
+	const httpsBase = "https://svc.westyx.dev"
+	clearClosedNetworkEnv(t)
+	for _, raw := range []string{"yes", "2", "maybe"} {
+		t.Setenv(ClosedNetworkEnv, raw)
+		if _, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey}); err == nil {
+			t.Errorf("WESTYX_CLOSED_NETWORK=%q: expected error", raw)
+		}
+	}
+}
+
+func TestResolveConfig_RejectsInvalidProxyURLAndRedacts(t *testing.T) {
+	const httpsBase = "https://svc.westyx.dev"
+	clearClosedNetworkEnv(t)
+
+	tests := []struct {
+		name    string
+		raw     string
+		secrets []string
+	}{
+		{name: "https scheme", raw: "https://wxnet-sidecar:24790"},
+		{name: "socks5 scheme", raw: "socks5://wxnet-sidecar:1080"},
+		{name: "no host", raw: "http://"},
+		{name: "port only no hostname", raw: "http://:24790"},
+		{name: "non-root path", raw: "http://wxnet-sidecar:24790/prefix"},
+		{name: "query", raw: "http://wxnet-sidecar:24790?tok=s3cr3t", secrets: []string{"s3cr3t", "tok"}},
+		{name: "empty query", raw: "http://wxnet-sidecar:24790?"},
+		{name: "fragment", raw: "http://wxnet-sidecar:24790#fr4g", secrets: []string{"fr4g"}},
+		{name: "empty fragment", raw: "http://wxnet-sidecar:24790#"},
+		{name: "userinfo", raw: "http://us3r:p4ss@wxnet-sidecar:24790", secrets: []string{"us3r", "p4ss"}},
+		{name: "userinfo username only", raw: "http://us3r@wxnet-sidecar:24790", secrets: []string{"us3r"}},
+		{name: "malformed single slash userinfo", raw: "http:/us3r:p4ss@wxnet-sidecar:24790", secrets: []string{"us3r", "p4ss"}},
+		{name: "malformed triple slash userinfo", raw: "http:///us3r:p4ss@wxnet-sidecar:24790", secrets: []string{"us3r", "p4ss"}},
+		{name: "userinfo in path", raw: "http://wxnet-sidecar/us3r:p4ss@x", secrets: []string{"us3r", "p4ss"}},
+		{name: "userinfo without scheme", raw: "us3r:p4ss@wxnet-sidecar:24790", secrets: []string{"us3r", "p4ss"}},
+		{name: "out of range port", raw: "http://wxnet-sidecar:70000"},
+		{name: "zero port", raw: "http://wxnet-sidecar:0"},
+		{name: "unparseable", raw: "http://wxnet-sidecar/%zz?tok=abc", secrets: []string{"%zz", "tok", "abc"}},
+	}
+	for _, tt := range tests {
+		_, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey, ProxyURL: tt.raw})
 		if err == nil {
-			t.Fatal("expected conflict error when ProxyURL and ClosedNetwork=false are both explicitly set")
+			t.Errorf("%s: ProxyURL=%q accepted", tt.name, tt.raw)
+			continue
 		}
-	})
+		assertErrorRedacts(t, tt.name, err, tt.secrets)
+	}
+}
 
-	t.Run("CA cert env and explicit override standalone without proxy", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "")
-		t.Setenv(ProxyURLEnv, "")
-		t.Setenv(CACertEnv, "  /tmp/env-ca.pem  ")
-		got, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey})
-		if err != nil {
-			t.Fatalf("resolveConfig = %v", err)
-		}
-		if got.proxyURL != nil || got.caCertFile != "/tmp/env-ca.pem" {
-			t.Fatalf("got proxyURL=%v caCertFile=%q", got.proxyURL, got.caCertFile)
-		}
-		got, err = resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey, CACertFile: "  /tmp/cfg-ca.pem  "})
-		if err != nil {
-			t.Fatalf("resolveConfig override = %v", err)
-		}
-		if got.caCertFile != "/tmp/cfg-ca.pem" {
-			t.Fatalf("caCertFile = %q, want /tmp/cfg-ca.pem", got.caCertFile)
-		}
-	})
-
-	t.Run("invalid explicit ProxyPort fails closed even when disabled or ProxyURL set", func(t *testing.T) {
-		t.Setenv(ProxyPortEnv, "")
-		for _, port := range []int{0, -1, 65536} {
-			for _, tc := range []Config{
-				{BaseURL: httpsBase, APIKey: hardeningKey, ClosedNetwork: boolPtr(false), ProxyPort: intPtr(port)},
-				{BaseURL: httpsBase, APIKey: hardeningKey, ProxyURL: "http://sidecar:24790", ProxyPort: intPtr(port)},
-			} {
-				if _, err := resolveConfig(tc); err == nil {
-					t.Errorf("port=%d cfg=%+v: expected error", port, tc)
-				}
-			}
-		}
-	})
-
-	t.Run("invalid env WESTYX_PROXY_PORT fails closed even when disabled", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "false")
-		for _, raw := range []string{"0", "-5", "65536", "abc", "12.3"} {
-			t.Setenv(ProxyPortEnv, raw)
-			if _, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey}); err == nil {
-				t.Errorf("WESTYX_PROXY_PORT=%q: expected error", raw)
-			}
-		}
-	})
-
-	t.Run("invalid env WESTYX_CLOSED_NETWORK fails closed", func(t *testing.T) {
-		t.Setenv(ProxyPortEnv, "")
-		t.Setenv(ProxyURLEnv, "")
-		for _, raw := range []string{"yes", "2", "maybe"} {
-			t.Setenv(ClosedNetworkEnv, raw)
-			if _, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey}); err == nil {
-				t.Errorf("WESTYX_CLOSED_NETWORK=%q: expected error", raw)
-			}
-		}
-	})
-
-	t.Run("invalid ProxyURL rejected and secrets redacted", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "")
-		t.Setenv(ProxyPortEnv, "")
-		t.Setenv(ProxyURLEnv, "")
-		tests := []struct {
-			name    string
-			raw     string
-			secrets []string
-		}{
-			{name: "https scheme", raw: "https://wxnet-sidecar:24790"},
-			{name: "socks5 scheme", raw: "socks5://wxnet-sidecar:1080"},
-			{name: "no host", raw: "http://"},
-			{name: "port only no hostname", raw: "http://:24790"},
-			{name: "non-root path", raw: "http://wxnet-sidecar:24790/prefix"},
-			{name: "query", raw: "http://wxnet-sidecar:24790?tok=s3cr3t", secrets: []string{"s3cr3t", "tok"}},
-			{name: "empty query", raw: "http://wxnet-sidecar:24790?"},
-			{name: "fragment", raw: "http://wxnet-sidecar:24790#fr4g", secrets: []string{"fr4g"}},
-			{name: "empty fragment", raw: "http://wxnet-sidecar:24790#"},
-			{name: "userinfo", raw: "http://us3r:p4ss@wxnet-sidecar:24790", secrets: []string{"us3r", "p4ss"}},
-			{name: "userinfo username only", raw: "http://us3r@wxnet-sidecar:24790", secrets: []string{"us3r"}},
-			{name: "malformed single slash userinfo", raw: "http:/us3r:p4ss@wxnet-sidecar:24790", secrets: []string{"us3r", "p4ss"}},
-			{name: "malformed triple slash userinfo", raw: "http:///us3r:p4ss@wxnet-sidecar:24790", secrets: []string{"us3r", "p4ss"}},
-			{name: "userinfo in path", raw: "http://wxnet-sidecar/us3r:p4ss@x", secrets: []string{"us3r", "p4ss"}},
-			{name: "userinfo without scheme", raw: "us3r:p4ss@wxnet-sidecar:24790", secrets: []string{"us3r", "p4ss"}},
-			{name: "out of range port", raw: "http://wxnet-sidecar:70000"},
-			{name: "zero port", raw: "http://wxnet-sidecar:0"},
-			{name: "unparseable", raw: "http://wxnet-sidecar/%zz?tok=abc", secrets: []string{"%zz", "tok", "abc"}},
-		}
-		for _, tt := range tests {
-			_, err := resolveConfig(Config{BaseURL: httpsBase, APIKey: hardeningKey, ProxyURL: tt.raw})
-			if err == nil {
-				t.Errorf("%s: ProxyURL=%q accepted", tt.name, tt.raw)
-				continue
-			}
-			for _, sec := range tt.secrets {
-				if strings.Contains(err.Error(), sec) {
-					t.Errorf("%s: error %q leaks %q", tt.name, err, sec)
-				}
-			}
-		}
-	})
-
-	t.Run("non-https BaseURL with active proxy mode fails closed", func(t *testing.T) {
-		t.Setenv(ClosedNetworkEnv, "true")
-		t.Setenv(ProxyPortEnv, "")
-		t.Setenv(ProxyURLEnv, "")
-		if _, err := resolveConfig(Config{BaseURL: "http://127.0.0.1:8080", APIKey: hardeningKey}); err == nil {
-			t.Fatal("expected error for http:// loopback BaseURL when proxy mode is active")
-		}
-		t.Setenv(ClosedNetworkEnv, "")
-		if _, err := resolveConfig(Config{
-			BaseURL:  "http://localhost:8080",
-			APIKey:   hardeningKey,
-			ProxyURL: "http://127.0.0.1:24790",
-		}); err == nil {
-			t.Fatal("expected error for http:// localhost BaseURL when ProxyURL is active")
-		}
-	})
+func TestResolveConfig_RejectsNonHTTPSBaseURLWithProxy(t *testing.T) {
+	clearClosedNetworkEnv(t)
+	t.Setenv(ClosedNetworkEnv, "true")
+	if _, err := resolveConfig(Config{BaseURL: "http://127.0.0.1:8080", APIKey: hardeningKey}); err == nil {
+		t.Fatal("expected error for http:// loopback BaseURL when proxy mode is active")
+	}
+	t.Setenv(ClosedNetworkEnv, "")
+	if _, err := resolveConfig(Config{
+		BaseURL:  "http://localhost:8080",
+		APIKey:   hardeningKey,
+		ProxyURL: "http://127.0.0.1:24790",
+	}); err == nil {
+		t.Fatal("expected error for http:// localhost BaseURL when ProxyURL is active")
+	}
 }
 
 func TestResolveConfig_RejectsCustomHTTPClientWithProxyOrCA(t *testing.T) {
