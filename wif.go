@@ -655,7 +655,7 @@ func validateAzureClientID(raw string) (string, error) {
 // token exchanges. It refuses redirects so client_assertion is never forwarded
 // to another host, keeps no cookies, and bounds every request to entraTokenTimeout.
 func newEntraTokenClient() *http.Client {
-	t := newTransport()
+	t := newTransport(transportOptions{})
 	t.MaxIdleConns = 2
 	t.MaxIdleConnsPerHost = 2
 	t.ResponseHeaderTimeout = entraTokenTimeout

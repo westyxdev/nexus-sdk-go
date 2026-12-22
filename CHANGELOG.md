@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Closed-network HTTP/1.1 `CONNECT` proxy and custom Root CA support:** added `ClosedNetwork *bool`
+  (`WESTYX_CLOSED_NETWORK`), `ProxyPort *int` (`WESTYX_PROXY_PORT`, default `24790`), `ProxyURL string`
+  (`WESTYX_PROXY_URL`), and `CACertFile string` (`WESTYX_CA_CERT`) to `nexus.Config` with ADR 0010
+  per-field precedence. Proxy and custom Root CA apply exclusively to Nexus sync, SSE stream, and
+  `/v1/auth/token-exchange` transports; cloud metadata/IMDS keeps `Proxy: nil` and Entra ID token
+  exchange keeps `http.ProxyFromEnvironment` with no Nexus CA.
+
+### Changed
+
+- **Fail-closed custom `HTTPClient` guard:** `NewClient` fails fast if `Config.HTTPClient` is set
+  while a Nexus proxy URL or `CACertFile` resolves active. Note that `westyx dev run` injects
+  `WESTYX_CLOSED_NETWORK=true`, which fails fast on applications that inject a custom `HTTPClient`.
+
 ## [0.22.1] - 2026-12-06
 
 ### Fixed
